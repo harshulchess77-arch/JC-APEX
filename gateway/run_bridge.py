@@ -278,6 +278,22 @@ class UnifiedTelemetryBridge:
             print(f"[RX HARDWARE ERR] {data}")
             return
 
+        # Handle receiver 1 Hz status heartbeat (avoids interpreting heartbeat as a packet)
+        if data.get("type") == "status":
+            link_str = "ACTIVE" if data.get("link") else "LOST/WAITING"
+            age_ms = data.get("last_rx_age_ms", 0)
+            ok_pkts = data.get("ok", 0)
+            bad_pkts = data.get("bad", 0)
+            loss_pct = float(data.get("loss_pct", 0.0))
+            rssi = data.get("rssi", 0)
+            snr = float(data.get("snr", 0.0))
+            print(
+                f"[RX HEARTBEAT] Link: {link_str} | Age: {age_ms}ms | "
+                f"OK: {ok_pkts} | Bad: {bad_pkts} | Loss: {loss_pct:.1f}% | "
+                f"RSSI: {rssi}dBm | SNR: {snr:.1f}dB"
+            )
+            return
+
         # Flexible field extraction (supports v2.1 and legacy field names)
         packet_id = int(data.get("id") or data.get("packet_id") or 0)
         amps      = float(data.get("amps") or data.get("current") or 0.0)
