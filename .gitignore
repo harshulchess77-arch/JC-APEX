@@ -28,6 +28,13 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Build artifacts & test binaries
+*.exe
+*.obj
+*.o
+test_protocol
+test_protocol.exe
+
 # Node
 node_modules
 dist
