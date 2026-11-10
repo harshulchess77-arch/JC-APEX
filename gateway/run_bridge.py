@@ -308,6 +308,12 @@ class UnifiedTelemetryBridge:
         rssi      = int(data.get("rssi") or 0)
         snr       = float(data.get("snr") or 0.0)
 
+        # v3.0 Extended diagnostics fields
+        seq       = int(data.get("seq") or packet_id)
+        boot      = int(data.get("boot") or 1)
+        flags     = int(data.get("flags") or 0)
+        loss_pct  = float(data.get("loss_pct") or 0.0)
+
         # Packet gap diagnostics
         if self.last_packet_id >= 0 and packet_id > (self.last_packet_id + 1):
             gap = packet_id - (self.last_packet_id + 1)
@@ -344,11 +350,17 @@ class UnifiedTelemetryBridge:
                 self.upload_queue.put_nowait(payload)
 
         mode_tag = "[LIVE]" if self.live_upload_enabled else "[CSV]"
+        alerts = ""
+        if flags & 0x02:
+            alerts += " ⚠️ [ADC CLIP]"
+        if flags & 0x20:
+            alerts += " ⚠️ [LOW BATT]"
+
         print(
             f"[{datetime.now().strftime('%H:%M:%S')}] PKT #{packet_id:<5} | "
             f"{volts:>5.2f}V | {amps:>5.2f}A | {watts:>6.1f}W | {wh:>5.1f}Wh | "
             f"SpdH: {speed_h:>4.1f}mph | GPS: {speed_g:>4.1f}mph | "
-            f"Sats: {sats:>2} | RSSI: {rssi:>4}dBm -> {mode_tag}"
+            f"Sats: {sats:>2} | RSSI: {rssi:>4}dBm -> {mode_tag}{alerts}"
         )
 
         # 3. Process through AI ORACLE if available

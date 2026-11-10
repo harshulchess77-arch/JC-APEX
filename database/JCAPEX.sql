@@ -57,7 +57,12 @@ CREATE TABLE public.telemetry_logs (
     longitude NUMERIC(10,6) DEFAULT 0.000000,
     sats INT DEFAULT 0,
     rssi INT DEFAULT 0,
-    snr NUMERIC(4,1) DEFAULT 0.0
+    snr NUMERIC(4,1) DEFAULT 0.0,
+    seq INT DEFAULT NULL,
+    boot INT DEFAULT NULL,
+    uptime_ms BIGINT DEFAULT NULL,
+    flags INT DEFAULT NULL,
+    loss_pct NUMERIC(4,1) DEFAULT NULL
 );
 
 -- Create indexes for performance
