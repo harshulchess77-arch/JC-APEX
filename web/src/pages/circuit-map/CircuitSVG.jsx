@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { fitGpsToSvg, getGpsBounds } from './gps-utils';
+import { fitGpsToSvg } from './gps-utils';
 import OvalTrackGeometry from '@/lib/OvalTrackGeometry';
 
 export default function CircuitSVG({

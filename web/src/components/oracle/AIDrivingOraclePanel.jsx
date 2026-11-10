@@ -11,8 +11,8 @@
  * ============================================================================
  */
 
-import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import React, { useState } from 'react';
+import { motion } from 'framer-motion';
 import { Brain, Zap, Cloud, Gauge, AlertTriangle, CheckCircle } from 'lucide-react';
 import { useAIDrivingOracle, ORACLE_SEVERITY } from '@/hooks/useAIDrivingOracle';
 

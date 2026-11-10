@@ -1,6 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useRef } from 'react';
 import { Radio, CheckCircle2, Clock } from 'lucide-react';
-import { supabase } from '@/lib/supabaseClient';
 import { useRealtimeTelemetry, COMMAND_STATUS } from '@/hooks/useRealtimeTelemetry';
 
 const COMMANDS = [

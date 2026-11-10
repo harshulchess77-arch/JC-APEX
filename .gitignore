@@ -57,3 +57,4 @@ web/dist
 web/.vite
 # Allow .env.example
 !web/.env.example
+.vercel/

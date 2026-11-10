@@ -2,7 +2,7 @@ import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { LogOut, LayoutDashboard, Flag } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { FLAG_CFG, COMMANDS } from './FlagConfig';
+import { FLAG_CFG } from './FlagConfig';
 
 /**
  * DriverTopBar - Top navigation bar for Driver HUD

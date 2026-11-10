@@ -21,6 +21,8 @@ import ChampionshipStandings from './pages/ChampionshipStandings';
 import TelemetryDashboard from './pages/TelemetryDashbaord';
 import CircuitMap from './pages/CircuitMap';
 import AppSettings from './pages/AppSettings';
+import VehicleConfig from './pages/VehicleConfig';
+import Demo from './pages/Demo';
 import LiveComms from './pages/LiveComms';
 import Benchmarks from './pages/Benchmarks';
 import { RaceEngineProvider } from '@/lib/RaceEngineContext';
@@ -49,6 +51,7 @@ const AuthenticatedApp = () => {
         <Route path="/" element={<Landing />} />
         <Route path="/login" element={<RoleSelect />} />
         <Route path="/privacy" element={<PrivacyPolicy />} />
+        <Route path="/demo" element={<Demo />} />
         <Route path="/command-center" element={<Navigate to="/pit" replace />} />
 
         {/* ── ERROR PAGES ── */}
@@ -67,6 +70,7 @@ const AuthenticatedApp = () => {
           <Route path="/telemetry-dashboard"    element={<TelemetryDashboard />} />
           <Route path="/circuit-map"            element={<CircuitMap />} />
           <Route path="/settings"               element={<AppSettings />} />
+          <Route path="/vehicle-config"         element={<VehicleConfig />} />
           <Route path="/live-comms"             element={<LiveComms />} />
           <Route path="/benchmarks"             element={<Benchmarks />} />
           <Route path="*"                       element={<NotFound />} />

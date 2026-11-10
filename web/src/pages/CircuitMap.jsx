@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, Map, Navigation } from 'lucide-react';
 import { useTelemetry } from '../hooks/useTelemetry';
 // Anime.js v4 integration
-import { animate, svg, createScope } from 'animejs';
+import { svg, createScope } from 'animejs';
 import CircuitSVG from './circuit-map/CircuitSVG';
 import InfoPanel from './circuit-map/InfoPanel';
 import { useGpsTracking } from './circuit-map/useGpsTracking';

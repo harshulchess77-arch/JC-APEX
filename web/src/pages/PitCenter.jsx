@@ -11,7 +11,6 @@ import CircuitMapTab from '../components/pit/CircuitMapTab';
 import PitHeader from './pit-center/PitHeader';
 import PitSidebar from './pit-center/PitSidebar';
 import { TABS } from './pit-center/pit-constants';
-import { MetricChip } from '../components/common';
 import AIDrivingOraclePanel from '../components/oracle/AIDrivingOraclePanel';
 import AIOraclePanel from '../components/pit/AIOraclePanel';
 import WeatherStrip from '../components/pit/WeatherStrip';

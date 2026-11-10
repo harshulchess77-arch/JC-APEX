@@ -1,5 +1,6 @@
 import React from 'react';
-import { CIRCUIT_SECTORS, CIRCUIT_PIT_INFO, CIRCUIT_SEGMENTS } from '@/lib/constants';
+import { CIRCUIT_SECTORS } from '@/lib/constants';
+import { PIT_INFO, SEGMENTS } from './circuit-constants';
 
 export default function InfoPanel({ activeSegment, setActiveSegment }) {
   return (

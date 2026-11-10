@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Brain, Zap, Droplets, Wind, AlertTriangle, CheckCircle, X } from 'lucide-react';
 import { useAIOracle, getAIColor, getAIBackground, AI_PRIORITY, AI_CATEGORY } from '@/hooks/useAIOracle';
 import { useWeather } from '@/lib/WeatherContext';

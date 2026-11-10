@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useTelemetry } from '../hooks/useTelemetry';
-import { useRealtimeTelemetry, COMMAND_STATUS } from '../hooks/useRealtimeTelemetry';
+import { useRealtimeTelemetry } from '../hooks/useRealtimeTelemetry';
 import { usePasscodeAuth } from '@/lib/PasscodeAuthContext';
 import { FLAG_CFG, FLAG_MODAL_CFG, STRATEGY_MODAL_CFG } from '../components/driver/FlagConfig';
 import DriverTopBar from '../components/driver/DriverTopBar';
@@ -10,7 +10,6 @@ import DriverLeftPanel from '../components/driver/DriverLeftPanel';
 import SpeedometerPanel from '../components/driver/SpeedometerPanel';
 import DriverRightPanel from '../components/driver/DriverRightPanel';
 import AIRecommendationOverlay from '../components/driver/AIRecommendationOverlay';
-import { CheckCircle2 } from 'lucide-react';
 
 export default function DriverHUD() {
   const navigate = useNavigate();
