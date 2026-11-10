@@ -58,8 +58,9 @@ export default function RoleSelect() {
     if (!pin) { setError('Enter access password'); return; }
     const trimmed = pin.trim();
 
-    // Authenticate via universal login
-    const result = login(selected, trimmed);
+    // Authenticate via universal login (async: tries Supabase RPC first,
+    // falls back to local verification if RPC unavailable)
+    const result = await login(selected, trimmed);
     if (!result.success) {
       setError(`Invalid password for ${ROLES.find(r => r.id === selected)?.label || 'selected role'}. Enter a valid role passcode or DEMO@55`);
       return;
@@ -152,6 +153,7 @@ export default function RoleSelect() {
               onChange={e => setPin(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && handleEnter()}
               placeholder="Enter password..."
+              aria-label="Access password"
               className="w-full px-4 py-3.5 rounded border border-border bg-card/20 text-foreground font-mono text-base placeholder:text-muted-foreground/20 focus:outline-none focus:border-primary/40 focus:bg-card/40 transition-all"
             />
             <button

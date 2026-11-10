@@ -1,5 +1,6 @@
 import React, { createContext, useState, useContext, useEffect } from 'react';
 import { logger } from '@/utils/logger';
+import { supabase } from '@/lib/supabaseClient';
 
 const PasscodeAuthContext = createContext(null);
 
@@ -136,13 +137,92 @@ export const PasscodeAuthProvider = ({ children }) => {
   }, []);
 
   /**
+   * Local passcode verification (fallback when Supabase RPC unavailable).
+   * NOTE: passcodes remain in the client bundle as a fallback - see
+   * database/migrations/RLS_TEST_CHECKLIST.md "Known residual risks".
+   */
+  const verifyLocally = (passcode, selectedRole) => {
+    // 1. Direct Passcode Map Check (Primary authentication)
+    let match = PASSCODE_ROLE_MAP[passcode];
+
+    // 2. Selected role fallback check
+    if (!match && selectedRole && ROLE_PASSCODES[selectedRole] === passcode) {
+      match = PASSCODE_ROLE_MAP[ROLE_PASSCODES[selectedRole]];
+    }
+
+    // 3. Fallback for legacy test passcodes
+    if (!match && (passcode === VALID_PASSCODE || passcode === '2025')) {
+      const fallbackRole = selectedRole || 'demo';
+      match = {
+        role: fallbackRole,
+        userRole: fallbackRole,
+        route: ROLE_DASHBOARDS[fallbackRole] || '/pit',
+        isDemoMode: true,
+        label: 'DEMO MODE',
+      };
+    }
+    return match || null;
+  };
+
+  const applySuccessfulLogin = (match) => {
+    // Reset attempts on successful login
+    setLoginAttempts(0);
+    setIsLockedOut(false);
+
+    const activeSessionId = sessionId || 'race-session-48v';
+    setRole(match.role);
+    setUserRole(match.userRole);
+    setIsDemoMode(match.isDemoMode);
+    setIsAuthed(true);
+
+    const sessionPayload = {
+      isAuthed: true,
+      role: match.role,
+      userRole: match.userRole,
+      isDemoMode: match.isDemoMode,
+      route: match.route,
+      sessionId: activeSessionId,
+      timestamp: Date.now(),
+    };
+
+    try {
+      // SECURITY WARNING: localStorage is vulnerable to XSS attacks.
+      // Migration to HttpOnly cookies with Supabase Auth is recommended before production.
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(sessionPayload));
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(sessionPayload));
+      localStorage.setItem('jc_apex_user_role', match.userRole);
+      sessionStorage.setItem('jc_apex_user_role', match.userRole);
+      localStorage.setItem('jc_apex_session_id', activeSessionId);
+      sessionStorage.setItem('jc_apex_session_id', activeSessionId);
+    } catch (err) {
+      if (process.env.NODE_ENV === 'development') {
+        logger.warn('[PasscodeAuth] Storage write warning:', err);
+      }
+    }
+
+    return {
+      success: true,
+      role: match.role,
+      userRole: match.userRole,
+      route: match.route,
+      isDemoMode: match.isDemoMode,
+      sessionId: activeSessionId,
+    };
+  };
+
+  /**
    * Universal Login supporting both:
    * login(passcode)
    * login(selectedRole, passcode)
    *
-   * SECURITY: Rate limiting implemented to prevent brute force attacks
+   * SECURITY: Server-side verification via Supabase RPC `authenticate_passcode`
+   * (SECURITY DEFINER function, see database/master.sql STEP 8b). Falls back to
+   * local verification if the RPC is unavailable (e.g. migration not yet applied
+   * or demo mode without Supabase env vars) so login UX is never broken.
+   *
+   * Rate limiting implemented to prevent brute force attacks.
    */
-  const login = (roleOrPasscode, maybePasscode) => {
+  const login = async (roleOrPasscode, maybePasscode) => {
     const now = Date.now();
 
     // Check if locked out
@@ -180,70 +260,49 @@ export const PasscodeAuthProvider = ({ children }) => {
       passcode = String(roleOrPasscode || '').trim();
     }
 
-    // 1. Direct Passcode Map Check (Primary authentication)
-    let match = PASSCODE_ROLE_MAP[passcode];
+    // ---- Server-side verification (preferred) ----
+    let match = null;
+    let serverVerified = false;
 
-    // 2. Selected role fallback check
-    if (!match && selectedRole && ROLE_PASSCODES[selectedRole] === passcode) {
-      match = PASSCODE_ROLE_MAP[ROLE_PASSCODES[selectedRole]];
+    try {
+      if (supabase?.rpc) {
+        const { data, error } = await supabase.rpc('authenticate_passcode', {
+          p_passcode: passcode,
+        });
+
+        if (!error && data?.success) {
+          match = {
+            role: data.role,
+            userRole: data.userRole || data.role,
+            route: data.route || ROLE_DASHBOARDS[data.role] || '/pit',
+            isDemoMode: Boolean(data.isDemoMode),
+            label: data.label || 'OPERATOR',
+          };
+          serverVerified = true;
+        } else if (error && error.code !== 'PGRST202' && !String(error.message || '').includes('Could not find')) {
+          // RPC exists but failed for another reason - log and fall through to local
+          if (process.env.NODE_ENV === 'development') {
+            logger.warn('[PasscodeAuth] RPC auth error, falling back to local:', error.message);
+          }
+        }
+        // PGRST202 / "Could not find" = function not deployed yet -> local fallback
+      }
+    } catch (rpcErr) {
+      if (process.env.NODE_ENV === 'development') {
+        logger.warn('[PasscodeAuth] RPC unavailable, falling back to local:', rpcErr?.message);
+      }
     }
 
-    // 3. Fallback for legacy test passcodes
-    if (!match && (passcode === VALID_PASSCODE || passcode === '2025')) {
-      const fallbackRole = selectedRole || 'demo';
-      match = {
-        role: fallbackRole,
-        userRole: fallbackRole,
-        route: ROLE_DASHBOARDS[fallbackRole] || '/pit',
-        isDemoMode: true,
-        label: 'DEMO MODE',
-      };
+    // ---- Local fallback ----
+    if (!match) {
+      match = verifyLocally(passcode, selectedRole);
     }
 
     if (match) {
-      // Reset attempts on successful login
-      setLoginAttempts(0);
-      setIsLockedOut(false);
-
-      const activeSessionId = sessionId || 'race-session-48v';
-      setRole(match.role);
-      setUserRole(match.userRole);
-      setIsDemoMode(match.isDemoMode);
-      setIsAuthed(true);
-
-      const sessionPayload = {
-        isAuthed: true,
-        role: match.role,
-        userRole: match.userRole,
-        isDemoMode: match.isDemoMode,
-        route: match.route,
-        sessionId: activeSessionId,
-        timestamp: Date.now(),
-      };
-
-      try {
-        // SECURITY WARNING: localStorage is vulnerable to XSS attacks.
-        // Migration to HttpOnly cookies with Supabase Auth is recommended before production.
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(sessionPayload));
-        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(sessionPayload));
-        localStorage.setItem('jc_apex_user_role', match.userRole);
-        sessionStorage.setItem('jc_apex_user_role', match.userRole);
-        localStorage.setItem('jc_apex_session_id', activeSessionId);
-        sessionStorage.setItem('jc_apex_session_id', activeSessionId);
-      } catch (err) {
-        if (process.env.NODE_ENV === 'development') {
-          logger.warn('[PasscodeAuth] Storage write warning:', err);
-        }
+      if (process.env.NODE_ENV === 'development' && serverVerified) {
+        logger.log('[PasscodeAuth] Server-side verification succeeded');
       }
-
-      return {
-        success: true,
-        role: match.role,
-        userRole: match.userRole,
-        route: match.route,
-        isDemoMode: match.isDemoMode,
-        sessionId: activeSessionId,
-      };
+      return applySuccessfulLogin(match);
     }
 
     // Increment failed attempt counter

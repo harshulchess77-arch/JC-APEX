@@ -78,24 +78,24 @@ export default function IncidentReports() {
               ].map(f => (
                 <div key={f.key}>
                   <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">{f.label}</label>
-                  <input value={form[f.key]} onChange={e => set(f.key)(e.target.value)} placeholder={f.placeholder}
+                  <input value={form[f.key]} onChange={e => set(f.key)(e.target.value)} placeholder={f.placeholder} aria-label={f.label}
                     className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none placeholder:text-white/10" />
                 </div>
               ))}
               <div>
                 <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">Type</label>
-                <select value={form.type} onChange={e => set('type')(e.target.value)} className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none">
+                <select value={form.type} onChange={e => set('type')(e.target.value)} aria-label="Incident type" className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none">
                   {TYPES.map(t => <option key={t} value={t}>{t}</option>)}
                 </select>
               </div>
               <div>
                 <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">Severity</label>
-                <select value={form.severity} onChange={e => set('severity')(e.target.value)} className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none">
+                <select value={form.severity} onChange={e => set('severity')(e.target.value)} aria-label="Severity" className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none">
                   {SEVERITIES.map(s => <option key={s} value={s}>{s}</option>)}
                 </select>
               </div>
             </div>
-            <textarea value={form.notes} onChange={e => set('notes')(e.target.value)} rows={2} placeholder="Incident description..."
+            <textarea value={form.notes} onChange={e => set('notes')(e.target.value)} rows={2} placeholder="Incident description..." aria-label="Incident description"
               className="w-full px-2.5 py-2 mb-3 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs resize-none focus:outline-none placeholder:text-white/10" />
             <div className="flex gap-2">
               <button onClick={add} className="px-4 py-1.5 rounded bg-[#FFB300]/15 border border-[#FFB300]/30 text-[#FFB300] text-[9px] font-display font-bold tracking-widest hover:bg-[#FFB300]/25 transition-colors cursor-pointer">SUBMIT REPORT</button>

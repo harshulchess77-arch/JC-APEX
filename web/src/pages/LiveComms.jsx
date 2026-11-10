@@ -117,6 +117,7 @@ export default function LiveComms() {
               <input
                 value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && send(input)}
                 placeholder="Message from pit wall..."
+                aria-label="Message from pit wall"
                 className="flex-1 px-3 py-2 rounded border border-white/[0.06] bg-[#08090C] text-white/80 font-mono text-xs focus:outline-none focus:border-primary/30 placeholder:text-white/20" />
               <button onClick={() => send(input)}
                 className="px-3 py-2 rounded border border-primary/25 bg-primary/10 text-primary hover:bg-primary/20 transition-colors flex-shrink-0 cursor-pointer">

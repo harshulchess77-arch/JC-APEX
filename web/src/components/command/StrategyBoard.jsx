@@ -107,18 +107,18 @@ export default function StrategyBoard() {
                 {addingTo === colId && (
                   <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }}
                     className="px-2.5 pt-2.5 pb-1 border-b border-border/30 bg-card/30 space-y-1.5 overflow-hidden">
-                    <select value={newCard.type} onChange={e => setNewCard(p => ({ ...p, type: e.target.value }))}
+                    <select value={newCard.type} onChange={e => setNewCard(p => ({ ...p, type: e.target.value }))} aria-label="Card type"
                       className="w-full px-2 py-1.5 rounded border border-border bg-background/60 text-foreground font-mono text-[11px] focus:outline-none">
                       {Object.entries(TYPE_CONFIG).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
                     </select>
-                    <input value={newCard.title} onChange={e => setNewCard(p => ({ ...p, title: e.target.value }))} placeholder="Card title..."
+                    <input value={newCard.title} onChange={e => setNewCard(p => ({ ...p, title: e.target.value }))} placeholder="Card title..." aria-label="Card title"
                       className="w-full px-2 py-1.5 rounded border border-border bg-background/60 text-foreground font-mono text-[11px] focus:outline-none focus:border-primary/40 placeholder:text-muted-foreground/20" />
-                    <input value={newCard.detail} onChange={e => setNewCard(p => ({ ...p, detail: e.target.value }))} placeholder="Detail / action..."
+                    <input value={newCard.detail} onChange={e => setNewCard(p => ({ ...p, detail: e.target.value }))} placeholder="Detail / action..." aria-label="Card detail"
                       className="w-full px-2 py-1.5 rounded border border-border bg-background/60 text-foreground font-mono text-[11px] focus:outline-none focus:border-primary/40 placeholder:text-muted-foreground/20" />
                     <div className="flex gap-1.5">
-                      <input value={newCard.lap} onChange={e => setNewCard(p => ({ ...p, lap: e.target.value }))} placeholder="Lap #" type="number"
+                      <input value={newCard.lap} onChange={e => setNewCard(p => ({ ...p, lap: e.target.value }))} placeholder="Lap #" type="number" aria-label="Lap number"
                         className="w-20 px-2 py-1.5 rounded border border-border bg-background/60 text-foreground font-mono text-[11px] focus:outline-none" />
-                      <select value={newCard.priority} onChange={e => setNewCard(p => ({ ...p, priority: e.target.value }))}
+                      <select value={newCard.priority} onChange={e => setNewCard(p => ({ ...p, priority: e.target.value }))} aria-label="Priority"
                         className="flex-1 px-2 py-1.5 rounded border border-border bg-background/60 text-foreground font-mono text-[11px] focus:outline-none">
                         {['critical', 'high', 'medium', 'low'].map(p => <option key={p} value={p}>{p.toUpperCase()}</option>)}
                       </select>

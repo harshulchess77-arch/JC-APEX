@@ -33,6 +33,7 @@ export default function SiteFooter() {
           <ul className="space-y-2 text-[11px] font-mono">
             <li><Link to="/about" className="text-white/50 hover:text-primary transition-colors">About</Link></li>
             <li><Link to="/contact" className="text-white/50 hover:text-primary transition-colors">Contact</Link></li>
+            <li><Link to="/privacy" className="text-white/50 hover:text-primary transition-colors">Privacy Policy</Link></li>
           </ul>
         </div>
       </div>

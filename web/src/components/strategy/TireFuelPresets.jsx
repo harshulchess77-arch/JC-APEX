@@ -53,7 +53,7 @@ export default function TireFuelPresets() {
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">Preset Name</label>
-              <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. Soft Slicks + Lean Fuel"
+              <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. Soft Slicks + Lean Fuel" aria-label="Preset name"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>
             <div>
@@ -70,16 +70,16 @@ export default function TireFuelPresets() {
             </div>
             <div>
               <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">Tire Configuration</label>
-              <input value={form.tire} onChange={e => setForm({ ...form, tire: e.target.value })} placeholder="Slicks · 34 PSI"
+              <input value={form.tire} onChange={e => setForm({ ...form, tire: e.target.value })} placeholder="Slicks · 34 PSI" aria-label="Tire configuration"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#111] text-white/60 font-mono text-xs focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>
             <div>
               <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">Fuel Configuration</label>
-              <input value={form.fuel_config} onChange={e => setForm({ ...form, fuel_config: e.target.value })} placeholder="Lean · 5.5%/lap target"
+              <input value={form.fuel_config} onChange={e => setForm({ ...form, fuel_config: e.target.value })} placeholder="Lean · 5.5%/lap target" aria-label="Fuel configuration"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#111] text-white/60 font-mono text-xs focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>
           </div>
-          <textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} rows={2} placeholder="Notes..."
+          <textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} rows={2} placeholder="Notes..." aria-label="Preset notes"
             className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#111] text-white/60 font-mono text-xs resize-none focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
           <button onClick={save}
             className="flex items-center gap-2 px-4 py-1.5 rounded bg-primary/20 border border-primary/30 text-primary text-[9px] font-display font-bold tracking-widest hover:bg-primary/30 transition-colors">

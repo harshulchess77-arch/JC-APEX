@@ -10,6 +10,7 @@ import PasscodeProtectedRoute from '@/components/PasscodeProtectedRoute';
 import { PasscodeAuthProvider } from '@/lib/PasscodeAuthContext';
 import Landing from './pages/landings';
 import RoleSelect from './pages/RoleSelect';
+import PrivacyPolicy from './pages/PrivacyPolicy';
 import CommandCenter from './pages/CommandCenter';
 import PitCenter from './pages/PitCenter';
 import DriverHUD from './pages/DriverHUD';
@@ -25,6 +26,7 @@ import Benchmarks from './pages/Benchmarks';
 import { RaceEngineProvider } from '@/lib/RaceEngineContext';
 import { WeatherProvider } from '@/lib/WeatherContext';
 import GlobalCommandOverlay from './components/driver/GlobalCommandOverlay';
+import ConnectionStatusBar from './components/common/ConnectionStatusBar';
 
 const AuthenticatedApp = () => {
   const { isLoadingAuth, isLoadingPublicSettings } = useAuth();
@@ -46,6 +48,7 @@ const AuthenticatedApp = () => {
         {/* Root renders the high-level public Landing / Home page */}
         <Route path="/" element={<Landing />} />
         <Route path="/login" element={<RoleSelect />} />
+        <Route path="/privacy" element={<PrivacyPolicy />} />
         <Route path="/command-center" element={<Navigate to="/pit" replace />} />
 
         {/* ── ERROR PAGES ── */}
@@ -84,6 +87,7 @@ function App() {
               <AuthenticatedApp />
               {/* DriverCommandListener at absolute root level - never unmounts */}
               <GlobalCommandOverlay />
+              <ConnectionStatusBar />
               <Toaster />
             </Router>
           </QueryClientProvider>

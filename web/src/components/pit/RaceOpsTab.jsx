@@ -198,6 +198,7 @@ export default function RaceOpsTab({ flag, onFlagChange }) {
           <div className="flex gap-2">
             <input value={incidentInput} onChange={e => setIncidentInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && addIncident()}
               placeholder="Log incident…"
+              aria-label="Log incident"
               className="flex-1 px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/60 font-mono text-[10px] focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             <button onClick={addIncident} className="px-2.5 py-1.5 rounded border border-primary/25 text-primary text-[9px] font-display font-bold hover:bg-primary/10 transition-colors tracking-wider cursor-pointer">
               + LOG

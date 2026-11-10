@@ -63,7 +63,7 @@ export default function StrategyPresets({ currentMode, onApplyMode }) {
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <div className="text-[7px] font-mono tracking-widest text-white/20 uppercase mb-1">Preset Name</div>
-              <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. Wet Weather Cons"
+              <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. Wet Weather Cons" aria-label="Preset name"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/70 font-mono text-[10px] focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>
             <div>
@@ -80,22 +80,22 @@ export default function StrategyPresets({ currentMode, onApplyMode }) {
             </div>
             <div>
               <div className="text-[7px] font-mono tracking-widest text-white/20 uppercase mb-1">Pit Lap Target</div>
-              <input type="number" value={form.pit_lap} onChange={e => setForm({ ...form, pit_lap: e.target.value })} placeholder="6"
+              <input type="number" value={form.pit_lap} onChange={e => setForm({ ...form, pit_lap: e.target.value })} placeholder="6" aria-label="Pit lap target"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/70 font-mono text-[10px] focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>
             <div>
               <div className="text-[7px] font-mono tracking-widest text-white/20 uppercase mb-1">Energy Target %</div>
-              <input type="number" value={form.energy} onChange={e => setForm({ ...form, energy: e.target.value })} placeholder="35"
+              <input type="number" value={form.energy} onChange={e => setForm({ ...form, energy: e.target.value })} placeholder="35" aria-label="Energy target percent"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/70 font-mono text-[10px] focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>
             <div className="col-span-2">
               <div className="text-[7px] font-mono tracking-widest text-white/20 uppercase mb-1">Tire Choice</div>
-              <input value={form.tire} onChange={e => setForm({ ...form, tire: e.target.value })} placeholder="Slicks / Intermediates / Wets"
+              <input value={form.tire} onChange={e => setForm({ ...form, tire: e.target.value })} placeholder="Slicks / Intermediates / Wets" aria-label="Tire choice"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/70 font-mono text-[10px] focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>
             <div className="col-span-2">
               <div className="text-[7px] font-mono tracking-widest text-white/20 uppercase mb-1">Notes</div>
-              <textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Plan details…"
+              <textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Plan details…" aria-label="Preset notes"
                 className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/70 font-mono text-[10px] focus:outline-none focus:border-primary/30 placeholder:text-white/10 resize-none" rows={2} />
             </div>
           </div>

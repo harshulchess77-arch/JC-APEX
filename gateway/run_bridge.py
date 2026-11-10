@@ -39,6 +39,16 @@ except ImportError:
     AI_ORACLE_AVAILABLE = False
     print("[AI ORACLE] Module not available - running without AI recommendations")
 
+# Live weather engine (Open-Meteo multi-model + NWS alerts + obs bias).
+# Disabled gracefully if weather_engine.py is missing.
+try:
+    from weather_engine import WeatherEngine
+    WEATHER_AVAILABLE = True
+except ImportError:
+    WEATHER_AVAILABLE = False
+    WeatherEngine = None
+    print("[WEATHER] weather_engine.py not found - weather features disabled")
+
 load_dotenv()
 
 
@@ -89,6 +99,21 @@ class UnifiedTelemetryBridge:
         if AI_ORACLE_AVAILABLE:
             self.ai_oracle = AIOracle(race_duration_hours=1.0)
             print("[AI ORACLE] Initialized - tactical recommendations enabled")
+
+        # Live weather engine + Supabase publisher (background thread)
+        self.weather_engine = WeatherEngine(
+            supabase_url=self.supabase_url,
+            supabase_key=self.supabase_key,
+        ) if WEATHER_AVAILABLE else None
+        self.weather_payloads = {}
+        if self.weather_engine and self.weather_engine.venues():
+            names = ", ".join(v["name"] for v in self.weather_engine.venues())
+            print(f"[WEATHER] Multi-model weather enabled for: {names}")
+            self.weather_thread = threading.Thread(
+                target=self._weather_worker, daemon=True)
+            self.weather_thread.start()
+        elif self.weather_engine:
+            print("[WEATHER] No venues configured (WEATHER_VENUE or venues table)")
 
     def _init_csv_backup(self):
         with open(self.csv_backup, "w", encoding="utf-8") as f:
@@ -171,6 +196,74 @@ class UnifiedTelemetryBridge:
                 print(f"[NETWORK WARN] Supabase upload timeout/error (saved in CSV): {e}")
             finally:
                 self.upload_queue.task_done()
+
+    def _weather_worker(self):
+        """Background thread: refresh all venues every ~60s, upsert
+        weather_current rows, persist throttled history. Non-fatal errors."""
+        while self.running:
+            try:
+                payloads = self.weather_engine.refresh_all()
+                self.weather_payloads = payloads
+                self.weather_engine.persist(payloads)
+                for slug, p in payloads.items():
+                    cons = p.get("consensus") or {}
+                    rain = (p.get("rain_call") or {})
+                    print(f"[WEATHER] {slug}: {cons.get('temp_c')}C air, "
+                          f"{cons.get('track_temp_est_c')}C track(est), "
+                          f"rain60={rain.get('next_60min')} "
+                          f"({rain.get('confidence','?')} conf), "
+                          f"alerts={len(p.get('alerts') or [])}, "
+                          f"age={p.get('age_seconds')}s"
+                          f"{' [STALE]' if p.get('stale') else ''}"
+                          f"{' [OFFLINE]' if p.get('offline') else ''}")
+            except Exception as e:
+                print(f"[WEATHER ERR] worker error: {e}")
+            time.sleep(60)
+
+    def _weather_state_for_oracle(self):
+        """Map the freshest venue payload to ai_oracle.WeatherState dict."""
+        if not self.weather_payloads:
+            return None
+        # Use the first configured venue (pit wall default)
+        p = next(iter(self.weather_payloads.values()))
+        c = p.get("consensus") or {}
+        if p.get("offline") or c.get("temp_c") is None:
+            return {
+                "ambient_temp": 25.0, "track_temp": 32.0,
+                "rain_probability": 0.0, "wind_speed": 0.0,
+                "wind_direction": 0.0, "grip_coefficient": 1.0,
+                "humidity": 50.0, "last_updated": time.time(),
+                "weather_offline": True,
+            }
+        rain = (p.get("rain_call") or {})
+        rain_prob = rain.get("next_60min")
+        if rain_prob is None:
+            rain_prob = c.get("rain_prob_pct") or 0.0
+        # crude grip from rain + track temp (same family as web heuristic)
+        grip = 1.0
+        if rain_prob and rain_prob >= 60:
+            grip -= 0.35
+        elif rain_prob and rain_prob >= 30:
+            grip -= 0.15
+        tt = c.get("track_temp_est_c") or c.get("temp_c") or 25.0
+        if tt < 20:
+            grip -= 0.1
+        elif tt > 45:
+            grip -= 0.05
+        return {
+            "ambient_temp": c.get("temp_c") or 25.0,
+            "track_temp": tt,
+            "rain_probability": float(rain_prob or 0.0),
+            "wind_speed": c.get("wind_kmh") or 0.0,
+            "wind_direction": c.get("wind_dir_deg") or 0.0,
+            "grip_coefficient": round(max(0.4, min(1.0, grip)), 3),
+            "humidity": c.get("rh_pct") or 50.0,
+            "last_updated": time.time(),
+            "weather_offline": bool(p.get("offline")),
+            "weather_stale": bool(p.get("stale")),
+            "weather_rain_eta_min": rain.get("eta_min"),
+            "weather_rain_confidence": rain.get("confidence"),
+        }
 
     def process_line(self, raw_line):
         if not raw_line.startswith("{") or not raw_line.endswith("}"):
@@ -261,8 +354,10 @@ class UnifiedTelemetryBridge:
                     snr=snr,
                 )
 
-                # Create default weather state (would be populated from real weather API in production)
-                weather = WeatherState()  # Uses safe defaults
+                # Real multi-model weather consensus (falls back to neutral
+                # values flagged weather_offline when provider is unreachable)
+                ws = self._weather_state_for_oracle()
+                weather = WeatherState.from_dict(ws) if ws else WeatherState()
 
                 # Process and get recommendations
                 recommendations = self.ai_oracle.process_telemetry(

@@ -87,13 +87,13 @@ export default function AppSettings() {
                           style={{ left: values[f.key] ? '22px' : '2px' }} />
                       </button>
                     ) : f.type === 'select' ? (
-                      <select value={values[f.key]} onChange={e => set(f.key, e.target.value)}
+                      <select value={values[f.key]} onChange={e => set(f.key, e.target.value)} aria-label={f.label}
                         className="px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none focus:border-primary/30">
                         {f.options.map(o => <option key={o} value={o}>{o}</option>)}
                       </select>
                     ) : f.type === 'password' ? (
                       <div className="flex items-center gap-1">
-                        <input type={showPwd ? 'text' : 'password'} value={values[f.key]}
+                        <input type={showPwd ? 'text' : 'password'} value={values[f.key]} aria-label={f.label}
                           onChange={e => set(f.key, e.target.value)} placeholder={f.placeholder}
                           className="px-2.5 py-1.5 w-52 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
                         <button onClick={() => setShowPwd(v => !v)} className="text-white/20 hover:text-white/50 transition-colors p-1">
@@ -101,7 +101,7 @@ export default function AppSettings() {
                         </button>
                       </div>
                     ) : (
-                      <input type="text" value={values[f.key]} onChange={e => set(f.key, e.target.value)} placeholder={f.placeholder}
+                      <input type="text" value={values[f.key]} onChange={e => set(f.key, e.target.value)} placeholder={f.placeholder} aria-label={f.label}
                         className="px-2.5 py-1.5 w-52 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
                     )}
                   </div>

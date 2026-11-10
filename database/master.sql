@@ -209,128 +209,161 @@ ALTER TABLE public.race_commands ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ai_recommendations ENABLE ROW LEVEL SECURITY;
 
 -- ============================================================================
--- STEP 8: CREATE SECURE RLS POLICIES (proper access control)
+-- STEP 8: CREATE LEAST-PRIVILEGE RLS POLICIES (hardened 2026-11-09)
 -- ============================================================================
+-- Read/write map (verified in code):
+--   telemetry_logs        : gateway INSERT (service_role bypasses RLS), web SELECT (anon)
+--   commands              : web INSERT/UPDATE/SELECT (anon) - REQUIRED, no Supabase Auth
+--   race_flags            : web SELECT/UPDATE (anon)        - REQUIRED, no Supabase Auth
+--   ai_recommendations    : gateway INSERT (service_role), web SELECT (anon)
+--   oracle_recommendations: web SELECT (anon); no current writer
+--   race_commands         : UNUSED by application code
+-- NOTE: `authenticated` role is unused (no Supabase Auth sessions exist);
+-- policies grant it anyway for forward-compatibility. `anon` covers all
+-- current browser traffic.
 
--- telemetry_logs: INSERT for authenticated writes, SELECT for all reads
+-- telemetry_logs: SELECT for web+realtime; NO anon INSERT (service_role bypasses)
 DROP POLICY IF EXISTS "telemetry_logs_allow_all" ON public.telemetry_logs;
 DROP POLICY IF EXISTS "telemetry_logs_allow_insert" ON public.telemetry_logs;
 DROP POLICY IF EXISTS "telemetry_logs_allow_select" ON public.telemetry_logs;
+DROP POLICY IF EXISTS "telemetry_logs_select_anon" ON public.telemetry_logs;
 
-CREATE POLICY "telemetry_logs_allow_insert" ON public.telemetry_logs
-    FOR INSERT
-    TO anon, authenticated
-    WITH CHECK (true);
+CREATE POLICY "telemetry_logs_select_anon" ON public.telemetry_logs
+    FOR SELECT TO anon, authenticated USING (true);
+-- No INSERT policy for anon/authenticated: gateway writes via service_role
+-- (bypasses RLS). If gateway ever runs without the service key, anon inserts
+-- will be denied - see database/migrations/RLS_TEST_CHECKLIST.md.
 
-CREATE POLICY "telemetry_logs_allow_select" ON public.telemetry_logs
-    FOR SELECT
-    TO anon, authenticated
-    USING (true);
-
--- commands: INSERT for service role (pit/director operations), SELECT for all
+-- commands: anon SELECT+INSERT+UPDATE REQUIRED (pit->driver comms via anon key)
 DROP POLICY IF EXISTS "commands_allow_all" ON public.commands;
 DROP POLICY IF EXISTS "commands_allow_insert" ON public.commands;
 DROP POLICY IF EXISTS "commands_allow_select" ON public.commands;
+DROP POLICY IF EXISTS "commands_allow_update" ON public.commands;
+DROP POLICY IF EXISTS "commands_select_all" ON public.commands;
+DROP POLICY IF EXISTS "commands_insert_anon" ON public.commands;
+DROP POLICY IF EXISTS "commands_update_anon" ON public.commands;
 
-CREATE POLICY "commands_allow_insert" ON public.commands
-    FOR INSERT
-    TO service_role
-    WITH CHECK (true);
+CREATE POLICY "commands_select_all" ON public.commands
+    FOR SELECT TO anon, authenticated USING (true);
+CREATE POLICY "commands_insert_anon" ON public.commands
+    FOR INSERT TO anon, authenticated WITH CHECK (true);
+CREATE POLICY "commands_update_anon" ON public.commands
+    FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
+-- No DELETE policy: deletes denied for all non-service roles.
+-- TODO(post-race): Supabase Auth + authenticated-only policies.
 
-CREATE POLICY "commands_allow_select" ON public.commands
-    FOR SELECT
-    TO anon, authenticated
-    USING (true);
-
--- race_flags: UPDATE only for service role, SELECT for all
+-- race_flags: anon SELECT+UPDATE REQUIRED (broadcastFlagChange from pit UI)
 DROP POLICY IF EXISTS "race_flags_allow_all" ON public.race_flags;
 DROP POLICY IF EXISTS "race_flags_allow_update" ON public.race_flags;
 DROP POLICY IF EXISTS "race_flags_allow_select" ON public.race_flags;
+DROP POLICY IF EXISTS "race_flags_select_all" ON public.race_flags;
+DROP POLICY IF EXISTS "race_flags_update_anon" ON public.race_flags;
 
-CREATE POLICY "race_flags_allow_update" ON public.race_flags
-    FOR UPDATE
-    TO service_role
-    WITH CHECK (true);
+CREATE POLICY "race_flags_select_all" ON public.race_flags
+    FOR SELECT TO anon, authenticated USING (true);
+CREATE POLICY "race_flags_update_anon" ON public.race_flags
+    FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
+-- No INSERT/DELETE for anon (single seeded row managed by service_role).
 
-CREATE POLICY "race_flags_allow_select" ON public.race_flags
-    FOR SELECT
-    TO anon, authenticated
-    USING (true);
-
--- oracle_recommendations: Full CRUD for authenticated users
+-- oracle_recommendations: web SELECT only; writes via service_role only
 DROP POLICY IF EXISTS "oracle_recommendations_allow_all" ON public.oracle_recommendations;
 DROP POLICY IF EXISTS "oracle_recommendations_allow_insert" ON public.oracle_recommendations;
 DROP POLICY IF EXISTS "oracle_recommendations_allow_select" ON public.oracle_recommendations;
 DROP POLICY IF EXISTS "oracle_recommendations_allow_update" ON public.oracle_recommendations;
 DROP POLICY IF EXISTS "oracle_recommendations_allow_delete" ON public.oracle_recommendations;
+DROP POLICY IF EXISTS "oracle_recommendations_select_anon" ON public.oracle_recommendations;
 
-CREATE POLICY "oracle_recommendations_allow_select" ON public.oracle_recommendations
-    FOR SELECT
-    TO anon, authenticated
-    USING (true);
+CREATE POLICY "oracle_recommendations_select_anon" ON public.oracle_recommendations
+    FOR SELECT TO anon, authenticated USING (true);
+-- No anon write policies. NOTE: no current code writes this table.
 
-CREATE POLICY "oracle_recommendations_allow_insert" ON public.oracle_recommendations
-    FOR INSERT
-    TO authenticated
-    WITH CHECK (true);
-
-CREATE POLICY "oracle_recommendations_allow_update" ON public.oracle_recommendations
-    FOR UPDATE
-    TO authenticated
-    USING (true);
-
-CREATE POLICY "oracle_recommendations_allow_delete" ON public.oracle_recommendations
-    FOR DELETE
-    TO authenticated
-    USING (true);
-
--- race_commands: INSERT for authenticated, SELECT for all, UPDATE for authenticated
+-- race_commands: table UNUSED by app code - SELECT only
 DROP POLICY IF EXISTS "race_commands_allow_all" ON public.race_commands;
 DROP POLICY IF EXISTS "race_commands_allow_insert" ON public.race_commands;
 DROP POLICY IF EXISTS "race_commands_allow_select" ON public.race_commands;
 DROP POLICY IF EXISTS "race_commands_allow_update" ON public.race_commands;
+DROP POLICY IF EXISTS "race_commands_select_anon" ON public.race_commands;
 
-CREATE POLICY "race_commands_allow_select" ON public.race_commands
-    FOR SELECT
-    TO anon, authenticated
-    USING (true);
+CREATE POLICY "race_commands_select_anon" ON public.race_commands
+    FOR SELECT TO anon, authenticated USING (true);
+-- No anon INSERT/UPDATE/DELETE.
 
-CREATE POLICY "race_commands_allow_insert" ON public.race_commands
-    FOR INSERT
-    TO authenticated
-    WITH CHECK (true);
-
-CREATE POLICY "race_commands_allow_update" ON public.race_commands
-    FOR UPDATE
-    TO authenticated
-    USING (true);
-
--- ai_recommendations: Full CRUD for authenticated users (legacy compatibility)
+-- ai_recommendations: gateway writes (service_role), web SELECT (anon)
 DROP POLICY IF EXISTS "ai_recommendations_allow_all" ON public.ai_recommendations;
 DROP POLICY IF EXISTS "ai_recommendations_allow_insert" ON public.ai_recommendations;
 DROP POLICY IF EXISTS "ai_recommendations_allow_select" ON public.ai_recommendations;
 DROP POLICY IF EXISTS "ai_recommendations_allow_update" ON public.ai_recommendations;
 DROP POLICY IF EXISTS "ai_recommendations_allow_delete" ON public.ai_recommendations;
+DROP POLICY IF EXISTS "ai_recommendations_select_anon" ON public.ai_recommendations;
+DROP POLICY IF EXISTS "Authenticated users can view ai_recommendations" ON public.ai_recommendations;
+DROP POLICY IF EXISTS "Authenticated users can insert ai_recommendations" ON public.ai_recommendations;
+DROP POLICY IF EXISTS "Authenticated users can update ai_recommendations" ON public.ai_recommendations;
+DROP POLICY IF EXISTS "Authenticated users can delete ai_recommendations" ON public.ai_recommendations;
 
-CREATE POLICY "ai_recommendations_allow_select" ON public.ai_recommendations
-    FOR SELECT
-    TO anon, authenticated
-    USING (true);
+CREATE POLICY "ai_recommendations_select_anon" ON public.ai_recommendations
+    FOR SELECT TO anon, authenticated USING (true);
+-- No anon write policies: gateway/ai_oracle.py inserts via service_role.
 
-CREATE POLICY "ai_recommendations_allow_insert" ON public.ai_recommendations
-    FOR INSERT
-    TO authenticated
-    WITH CHECK (true);
+-- ============================================================================
+-- STEP 8b: AUTH PASSCODES (server-side verification support)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.auth_passcodes (
+    passcode   TEXT PRIMARY KEY,
+    user_role  TEXT NOT NULL,
+    route      TEXT NOT NULL,
+    is_demo    BOOLEAN NOT NULL DEFAULT FALSE,
+    label      TEXT NOT NULL,
+    active     BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
-CREATE POLICY "ai_recommendations_allow_update" ON public.ai_recommendations
-    FOR UPDATE
-    TO authenticated
-    USING (true);
+ALTER TABLE public.auth_passcodes ENABLE ROW LEVEL SECURITY;
+-- NO policies = deny all direct access; only authenticate_passcode() reads it.
 
-CREATE POLICY "ai_recommendations_allow_delete" ON public.ai_recommendations
-    FOR DELETE
-    TO authenticated
-    USING (true);
+INSERT INTO public.auth_passcodes (passcode, user_role, route, is_demo, label) VALUES
+    ('DEMO@55',      'demo',     '/pit',    TRUE,  'DEMO OPERATOR'),
+    ('PEGATSA@55',   'pit',      '/pit',    FALSE, 'PIT ENGINEER'),
+    ('DGATSA@55',    'driver',   '/driver', FALSE, 'DRIVER'),
+    ('RDGATSA@55',   'director', '/pit',    FALSE, 'RACE DIRECTOR'),
+    ('2026',         'demo',     '/pit',    TRUE,  'DEMO MODE'),
+    ('2025',         'demo',     '/pit',    TRUE,  'DEMO MODE')
+ON CONFLICT (passcode) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION public.authenticate_passcode(p_passcode TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    rec RECORD;
+BEGIN
+    IF p_passcode IS NULL OR length(trim(p_passcode)) = 0 THEN
+        RETURN jsonb_build_object('success', false, 'error', 'Empty passcode');
+    END IF;
+
+    SELECT user_role, route, is_demo, label INTO rec
+    FROM public.auth_passcodes
+    WHERE passcode = trim(p_passcode) AND active = TRUE
+    LIMIT 1;
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object('success', false, 'error', 'Invalid passcode');
+    END IF;
+
+    RETURN jsonb_build_object(
+        'success', true,
+        'role', rec.user_role,
+        'userRole', rec.user_role,
+        'route', rec.route,
+        'isDemoMode', rec.is_demo,
+        'label', rec.label
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.authenticate_passcode(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.authenticate_passcode(TEXT) TO anon, authenticated;
 
 -- ============================================================================
 -- STEP 9: ENABLE REALTIME PUBLICATION

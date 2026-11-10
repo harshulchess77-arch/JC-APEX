@@ -17,7 +17,7 @@ function Field({ label, value, onChange, placeholder = '', type = 'text', unit =
   return (
     <div>
       <label className="block text-[8px] font-mono tracking-widest text-white/25 uppercase mb-1">{label}{unit && <span className="text-white/15 ml-1">({unit})</span>}</label>
-      <input type={type} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
+      <input type={type} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} aria-label={label}
         className="w-full px-3 py-2 rounded border border-white/[0.06] bg-[#08090C] text-white/70 font-mono text-xs focus:outline-none focus:border-primary/30 transition-colors placeholder:text-white/10" />
     </div>
   );
@@ -162,7 +162,7 @@ export default function VehicleConfig() {
               <span className="text-[9px] font-display font-bold tracking-[0.2em] text-white/40 uppercase">SETUP NOTES</span>
             </div>
             <div className="p-4">
-              <textarea value={form.notes} onChange={e => set('notes')(e.target.value)} rows={4}
+              <textarea value={form.notes} onChange={e => set('notes')(e.target.value)} rows={4} aria-label="Setup notes"
                 placeholder="Track observations, special configurations, engineer notes..."
                 className="w-full px-3 py-2.5 rounded border border-white/[0.06] bg-[#08090C] text-white/70 font-mono text-xs resize-none focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
             </div>

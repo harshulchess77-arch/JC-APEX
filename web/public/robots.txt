@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Disallow: /pit
+Disallow: /driver
+Disallow: /command
+Disallow: /strategy
+Disallow: /race-director
+
+Sitemap: https://jc-apex.vercel.app/sitemap.xml

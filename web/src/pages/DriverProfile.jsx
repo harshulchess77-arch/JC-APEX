@@ -27,6 +27,7 @@ function StatInput({ label, value, onChange, type = 'text', placeholder = '' }) 
         value={value}
         onChange={e => onChange(e.target.value)}
         placeholder={placeholder}
+        aria-label={label}
         className="w-full px-3 py-2.5 rounded border border-[#262B3B] bg-[#141720] text-white font-mono text-sm focus:outline-none focus:border-[#FF1E42] focus:bg-[#1a1d26] transition-all placeholder:text-white/20"
       />
     </div>
@@ -40,6 +41,7 @@ function SelectInput({ label, value, onChange, options }) {
       <select
         value={value}
         onChange={e => onChange(e.target.value)}
+        aria-label={label}
         className="w-full px-3 py-2.5 rounded border border-[#262B3B] bg-[#141720] text-white font-mono text-sm focus:outline-none focus:border-[#FF1E42] transition-all"
       >
         {options.map(o => <option key={o} value={o}>{o}</option>)}
@@ -288,14 +290,14 @@ export default function DriverProfile() {
                       <div key={f.key} className="p-4 rounded border border-border bg-card/20 text-center">
                         <div className="text-3xl font-mono font-black text-primary mb-1">{form[f.key] || 0}</div>
                         <div className="text-[10px] font-mono text-muted-foreground/40 uppercase tracking-wider">{f.label}</div>
-                        <input type="number" value={form[f.key]} onChange={e => set(f.key)(e.target.value)}
+                        <input type="number" value={form[f.key]} onChange={e => set(f.key)(e.target.value)} aria-label={f.label}
                           className="w-full mt-2 px-2 py-1 rounded border border-border bg-background/40 text-foreground font-mono text-xs text-center focus:outline-none focus:border-primary/40" />
                       </div>
                     ))}
                     <div className="p-4 rounded border border-border bg-card/20 text-center">
                       <div className="text-3xl font-mono font-black text-yellow-500 mb-1">{form.best_finish || '—'}</div>
                       <div className="text-[10px] font-mono text-muted-foreground/40 uppercase tracking-wider mb-2">Best Finish</div>
-                      <input value={form.best_finish} onChange={e => set('best_finish')(e.target.value)} placeholder="e.g. 1st"
+                      <input value={form.best_finish} onChange={e => set('best_finish')(e.target.value)} placeholder="e.g. 1st" aria-label="Best finish"
                         className="w-full px-2 py-1 rounded border border-border bg-background/40 text-foreground font-mono text-xs text-center focus:outline-none focus:border-primary/40" />
                     </div>
                   </div>
@@ -313,7 +315,7 @@ export default function DriverProfile() {
                   <SelectInput label="Aero Configuration" value={form.aero_config} onChange={set('aero_config')} options={['Stock', 'Low Drag', 'High Downforce', 'Custom']} />
                   <div className="sm:col-span-2 lg:col-span-3">
                     <label className="block text-[10px] font-mono text-muted-foreground/40 uppercase tracking-wider mb-1.5">Setup Notes</label>
-                    <textarea value={form.setup_notes} onChange={e => set('setup_notes')(e.target.value)} rows={4}
+                    <textarea value={form.setup_notes} onChange={e => set('setup_notes')(e.target.value)} rows={4} aria-label="Setup notes"
                       placeholder="Suspension settings, motor controller tuning, special configurations..."
                       className="w-full px-3 py-2.5 rounded border border-[#262B3B] bg-[#141720] text-white font-mono text-sm resize-none focus:outline-none focus:border-[#FF1E42] transition-all placeholder:text-white/20" />
                   </div>
@@ -325,7 +327,7 @@ export default function DriverProfile() {
                   <label className="block text-[10px] font-mono text-muted-foreground/40 uppercase tracking-wider mb-1.5">
                     Driver Notes &amp; Race-Day Observations
                   </label>
-                  <textarea value={form.notes} onChange={e => set('notes')(e.target.value)} rows={12}
+                  <textarea value={form.notes} onChange={e => set('notes')(e.target.value)} rows={12} aria-label="Driver notes"
                     placeholder="Driving style notes, communication preferences, known strengths, weaknesses, medical considerations..."
                     className="w-full px-3 py-2.5 rounded border border-[#262B3B] bg-[#141720] text-white font-mono text-sm resize-none focus:outline-none focus:border-[#FF1E42] transition-all placeholder:text-white/20" />
                 </div>

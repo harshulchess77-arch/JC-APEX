@@ -478,6 +478,9 @@ void transmitTelemetryPacket() {
 
 void setup() {
   Serial.begin(115200);
+  // Bound serial command reads: readStringUntil() otherwise waits up to the
+  // default 1000ms timeout on a partial line, stalling the 5Hz telemetry loop.
+  Serial.setTimeout(50);
   delay(400);
 
   Serial.println(F("\n========================================================"));
@@ -507,13 +510,20 @@ void setup() {
   Serial1.setRxBufferSize(1024);
   Serial1.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
 
-  // Initialize SX1262 LoRa Radio
-  int state = radio.begin(LORA_FREQ, LORA_BW, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_TX_POWER, LORA_PREAMBLE);
+  // Initialize SX1262 LoRa Radio (retry transient SPI/init failures before fatal)
+  int state = RADIOLIB_ERR_NONE;
+  for (int attempt = 0; attempt < 5 && state != RADIOLIB_ERR_NONE; attempt++) {
+    state = radio.begin(LORA_FREQ, LORA_BW, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_TX_POWER, LORA_PREAMBLE);
+    if (state != RADIOLIB_ERR_NONE) {
+      Serial.printf("[LORA] init attempt %d failed (code %d), retrying...\n", attempt + 1, state);
+      delay(500);
+    }
+  }
   if (state == RADIOLIB_ERR_NONE) {
     radio.setDio1Action(onLoraTxDoneISR);
     Serial.println(F("[LORA OK] SX1262 915MHz Non-Blocking Transmitter Ready."));
   } else {
-    Serial.printf("[LORA FATAL] SX1262 init failed (code %d)\n", state);
+    Serial.printf("[LORA FATAL] SX1262 init failed after retries (code %d)\n", state);
     while (true) { delay(1000); }
   }
 

@@ -14,6 +14,7 @@ import { TABS } from './pit-center/pit-constants';
 import { MetricChip } from '../components/common';
 import AIDrivingOraclePanel from '../components/oracle/AIDrivingOraclePanel';
 import AIOraclePanel from '../components/pit/AIOraclePanel';
+import WeatherStrip from '../components/pit/WeatherStrip';
 
 export default function PitCenter() {
   const {
@@ -111,6 +112,9 @@ export default function PitCenter() {
               </button>
             ))}
           </div>
+
+          {/* Live multi-model weather strip (venue selector, staleness, alerts) */}
+          <WeatherStrip />
 
           {/* Tab content */}
           <div className="flex-1 overflow-y-auto p-3">

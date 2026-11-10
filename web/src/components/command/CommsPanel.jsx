@@ -49,6 +49,7 @@ export default function CommsPanel({ messages, onSendCommand }) {
           onChange={(e) => setCommand(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && handleSend()}
           placeholder="Enter command..."
+          aria-label="Enter command"
           className="flex-1 px-3 py-2 rounded border border-border bg-background text-xs font-mono text-foreground placeholder:text-muted-foreground/40 focus:outline-none focus:border-primary/40"
         />
         <button

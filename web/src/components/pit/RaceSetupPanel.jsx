@@ -16,7 +16,7 @@ function Field({ label, value, onChange, placeholder }) {
   return (
     <div>
       <div className="text-[7px] font-mono tracking-widest text-white/20 uppercase mb-1">{label}</div>
-      <input value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
+      <input value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} aria-label={label}
         className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/70 font-mono text-[10px] focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
     </div>
   );
@@ -70,7 +70,7 @@ export default function RaceSetupPanel({ open, onClose, onStart, isRunning, onSt
                 <div className="flex items-center gap-3">
                   <div className="flex-1">
                     <div className="text-[7px] font-mono tracking-widest text-white/20 uppercase mb-1">Total Laps</div>
-                    <input type="number" min={1} max={50} value={cfg.total_laps}
+                    <input type="number" min={1} max={50} value={cfg.total_laps} aria-label="Total laps"
                       onChange={e => set('total_laps')(Math.max(1, parseInt(e.target.value) || 1))}
                       className="w-24 px-2.5 py-1.5 rounded border border-white/[0.06] bg-white/[0.03] text-white/70 font-display font-bold text-lg focus:outline-none focus:border-primary/30" />
                   </div>

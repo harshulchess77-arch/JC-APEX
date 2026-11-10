@@ -408,7 +408,25 @@ class OvalTrackSectorAnalyzer:
 
 
 class AIOracle:
-    """Main AI ORACLE intelligence engine"""
+    """Main AI ORACLE intelligence engine
+
+    SINGLE-INSTANCE GUARD (rate limiting / cooldowns):
+    -----------------------------------------------
+    The recommendation cooldown (`recommendation_cooldown`) and all engine
+    history buffers are IN-MEMORY and therefore PER-PROCESS. This class is
+    designed to run inside exactly ONE gateway process (run_bridge.py).
+
+    If you ever run multiple gateway instances against the same Supabase
+    project, each instance will independently generate recommendations and
+    the 5s cooldown will NOT be shared - duplicate/recommendation spam is
+    possible. Before scaling beyond one gateway:
+      1. Move cooldown + dedup state to Supabase (e.g. a last_recommendation_at
+         row per category, checked before insert), or
+      2. Add AI_ORACLE_ENABLED=false to all but one instance's environment.
+
+    Recommendation IDs include `int(time.time())` so cross-instance collisions
+    are unlikely but not impossible within the same second.
+    """
 
     def __init__(self, race_duration_hours: float = 1.0):
         self.energy_forecaster = EnergyForecaster(race_duration_hours)

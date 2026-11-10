@@ -253,7 +253,15 @@ void setup() {
 
   initOLED();
 
-  int state = radio.begin(LORA_FREQ, LORA_BW, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_TX_POWER, LORA_PREAMBLE);
+  // Retry transient SPI/init failures before declaring fatal
+  int state = RADIOLIB_ERR_NONE;
+  for (int attempt = 0; attempt < 5 && state != RADIOLIB_ERR_NONE; attempt++) {
+    state = radio.begin(LORA_FREQ, LORA_BW, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_TX_POWER, LORA_PREAMBLE);
+    if (state != RADIOLIB_ERR_NONE) {
+      Serial.printf("{\"error\":\"LORA_INIT_RETRY\",\"attempt\":%d,\"code\":%d}\n", attempt + 1, state);
+      delay(500);
+    }
+  }
   if (state == RADIOLIB_ERR_NONE) {
     radio.setDio1Action(onPacketReceivedISR);
     radio.startReceive();

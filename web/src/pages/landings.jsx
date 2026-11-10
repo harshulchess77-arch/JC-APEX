@@ -9,7 +9,7 @@ import FinalCTA from '../components/landing/FinalCTA';
 
 export default function Landing() {
   return (
-    <div className="bg-background min-h-screen">
+    <main className="bg-background min-h-screen">
       <HeroSection />
       <ProblemSolution />
       <OracleEngine />
@@ -17,6 +17,6 @@ export default function Landing() {
       <Capabilities />
       <StrategyAdvisor />
       <FinalCTA />
-    </div>
+    </main>
   );
 }

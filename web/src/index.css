@@ -213,3 +213,7 @@
     }
   }
 }
+/* Room for fixed ConnectionStatusBar (h-5 = 20px) */
+body {
+  padding-bottom: 20px;
+}

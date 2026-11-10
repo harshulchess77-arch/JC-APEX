@@ -54,19 +54,19 @@ export default function StrategyLibrary() {
               ].map(f => (
                 <div key={f.key}>
                   <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">{f.label}</label>
-                  <input value={newT[f.key]} onChange={e => s(f.key)(e.target.value)} placeholder={f.placeholder}
+                  <input value={newT[f.key]} onChange={e => s(f.key)(e.target.value)} placeholder={f.placeholder} aria-label={f.label}
                     className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none focus:border-primary/30 placeholder:text-white/10" />
                 </div>
               ))}
               <div>
                 <label className="block text-[7px] font-mono text-white/20 mb-1 tracking-widest uppercase">Strategy Mode</label>
-                <select value={newT.strategy} onChange={e => s('strategy')(e.target.value)}
+                <select value={newT.strategy} onChange={e => s('strategy')(e.target.value)} aria-label="Strategy mode"
                   className="w-full px-2.5 py-1.5 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs focus:outline-none">
                   {['aggressive', 'balanced', 'conserve'].map(v => <option key={v} value={v}>{v.toUpperCase()}</option>)}
                 </select>
               </div>
             </div>
-            <textarea value={newT.description} onChange={e => s('description')(e.target.value)} rows={2} placeholder="Strategy notes..."
+            <textarea value={newT.description} onChange={e => s('description')(e.target.value)} rows={2} placeholder="Strategy notes..." aria-label="Strategy notes"
               className="w-full px-2.5 py-1.5 mb-3 rounded border border-white/[0.06] bg-[#08090C] text-white/60 font-mono text-xs resize-none focus:outline-none placeholder:text-white/10" />
             <div className="flex gap-2">
               <button onClick={addTemplate} className="px-4 py-1.5 rounded bg-primary/20 border border-primary/30 text-primary text-[9px] font-display font-bold tracking-widest hover:bg-primary/30 transition-colors">
