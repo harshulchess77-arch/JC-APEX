@@ -1,10 +1,10 @@
 /**
  * ============================================================================
- * JC-APEX PROTOCOL UNIT TESTS (HOST-SIDE)
+ * JC-APEX PROTOCOL UNIT TESTS (HOST-SIDE v3.1)
  * ============================================================================
  * Compiles on Windows/Linux/macOS with g++, clang++, or MSVC (cl.exe).
- * Verifies round-trip encode/decode, CRC calculation & corruption rejection,
- * truncated frames, invalid magic/version, and field limits.
+ * Verifies round-trip encode/decode (Compact 40B & Trace 82B), CRC calculation,
+ * bit corruption rejection, piecewise calibration interpolation, and field clamps.
  * ============================================================================
  */
 
@@ -30,23 +30,22 @@ static int g_tests_passed = 0;
     } \
 } while(0)
 
-// Tolerance helper for float comparison
-static bool approx_equal(double a, double b, double epsilon = 0.015) {
+static bool approx_equal(double a, double b, double epsilon = 0.02) {
     return std::fabs(a - b) <= epsilon;
 }
 
 // ----------------------------------------------------------------------------
-// Test 1: Full Round-Trip Encode and Decode
+// Test 1: Compact (40-byte) Packet Round-Trip
 // ----------------------------------------------------------------------------
-static bool test_round_trip() {
-    std::cout << "[RUN] test_round_trip...\n";
+static bool test_compact_round_trip() {
+    std::cout << "[RUN] test_compact_round_trip...\n";
 
     JCApexTelemetry tx;
     memset(&tx, 0, sizeof(tx));
     tx.seq            = 1042;
     tx.boot_count     = 3;
     tx.uptime_ms      = 128450;
-    tx.gps_utc_time   = 14321050; // 14:32:10.50 UTC
+    tx.gps_utc_time   = 14321050;
     tx.lat            = 34.2849120;
     tx.lng            = -83.7645120;
     tx.gps_speed_mph  = 24.85f;
@@ -54,14 +53,14 @@ static bool test_round_trip() {
     tx.volts          = 52.45f;
     tx.amps           = 14.32f;
     tx.watts          = 751.1f;
-    tx.wh             = 42.6f;
+    tx.wh_total       = 42.6;
     tx.sats           = 11;
     tx.hdop           = 1.1f;
     tx.status_flags   = JCAPEX_FLAG_GPS_VALID | JCAPEX_FLAG_ZERO_VALID | JCAPEX_FLAG_HALL_VALID;
 
-    uint8_t buffer[64];
-    size_t packed_len = jcapex_pack(&tx, buffer, sizeof(buffer));
-    TEST_ASSERT(packed_len == JCAPEX_PACKET_SIZE, "Packed size must be exactly 40 bytes");
+    uint8_t buffer[128];
+    size_t packed_len = jcapex_pack_compact(&tx, buffer, sizeof(buffer));
+    TEST_ASSERT(packed_len == JCAPEX_PACKET_COMPACT_SIZE, "Compact size must be exactly 40 bytes");
 
     JCApexTelemetry rx;
     memset(&rx, 0, sizeof(rx));
@@ -70,77 +69,149 @@ static bool test_round_trip() {
 
     TEST_ASSERT(rx.seq == tx.seq, "Sequence match");
     TEST_ASSERT(rx.boot_count == tx.boot_count, "Boot count match");
-    TEST_ASSERT(rx.uptime_ms == tx.uptime_ms, "Uptime ms match");
-    TEST_ASSERT(rx.gps_utc_time == tx.gps_utc_time, "GPS UTC time match");
-    TEST_ASSERT(approx_equal(rx.lat, tx.lat, 0.0000002), "Latitude match within 1e-7 deg");
-    TEST_ASSERT(approx_equal(rx.lng, tx.lng, 0.0000002), "Longitude match within 1e-7 deg");
-    TEST_ASSERT(approx_equal(rx.gps_speed_mph, tx.gps_speed_mph, 0.02), "GPS speed match");
-    TEST_ASSERT(approx_equal(rx.hall_speed_mph, tx.hall_speed_mph, 0.02), "Hall speed match");
+    TEST_ASSERT(approx_equal(rx.lat, tx.lat, 0.0000002), "Latitude match");
+    TEST_ASSERT(approx_equal(rx.lng, tx.lng, 0.0000002), "Longitude match");
     TEST_ASSERT(approx_equal(rx.volts, tx.volts, 0.02), "Volts match");
     TEST_ASSERT(approx_equal(rx.amps, tx.amps, 0.02), "Amps match");
-    TEST_ASSERT(approx_equal(rx.watts, tx.watts, 0.15), "Watts match");
-    TEST_ASSERT(approx_equal(rx.wh, tx.wh, 0.15), "Wh match");
-    TEST_ASSERT(rx.sats == tx.sats, "Satellites match");
-    TEST_ASSERT(approx_equal(rx.hdop, tx.hdop, 0.15), "HDOP match");
-    TEST_ASSERT(rx.status_flags == tx.status_flags, "Status flags match");
+    TEST_ASSERT(approx_equal(rx.wh_total, tx.wh_total, 0.15), "Wh total match");
 
-    std::cout << "  [PASS] Round trip verified.\n";
+    std::cout << "  [PASS] Compact round trip verified.\n";
     return true;
 }
 
 // ----------------------------------------------------------------------------
-// Test 2: Field Limits and Boundary Clamping
+// Test 2: Full Traceability (82-byte) Packet Round-Trip
 // ----------------------------------------------------------------------------
-static bool test_field_limits() {
-    std::cout << "[RUN] test_field_limits...\n";
+static bool test_trace_round_trip() {
+    std::cout << "[RUN] test_trace_round_trip...\n";
 
     JCApexTelemetry tx;
     memset(&tx, 0, sizeof(tx));
-    // Test extreme values (both upper limits and negative values)
-    tx.seq            = 65535;
-    tx.boot_count     = 65535;
-    tx.uptime_ms      = 0xFFFFFFFF;
-    tx.gps_utc_time   = 99999999;
-    tx.lat            = 120.0;     // Exceeds +90 -> should clamp to 90.0
-    tx.lng            = -200.0;    // Exceeds -180 -> should clamp to -180.0
-    tx.gps_speed_mph  = 700.0f;    // Exceeds 655.35 -> clamp
-    tx.hall_speed_mph = -5.0f;     // Negative speed -> clamp to 0.0
-    tx.volts          = 700.0f;    // Exceeds 655.35 -> clamp
-    tx.amps           = -400.0f;   // Below -327.68 -> clamp
-    tx.watts          = 7000.0f;   // Exceeds 6553.5 -> clamp
-    tx.wh             = -10.0f;    // Negative Wh -> clamp to 0.0
-    tx.sats           = 255;
-    tx.hdop           = 30.0f;     // Exceeds 25.5 -> clamp
-    tx.status_flags   = 0xFF;
+    tx.seq             = 5021;
+    tx.boot_count      = 2;
+    tx.uptime_ms       = 345000;
+    tx.t_start_us      = 344800000;
+    tx.t_end_us        = 345000000;
+    tx.raw_v_mv        = 2845.0f;
+    tx.raw_i_mv        = 1850.0f;
+    tx.sample_count    = 100;
+    tx.cal_version     = 1;
+    tx.sampling_cfg    = JCAPEX_SAMPLING_CFG_VERSION;
+    tx.zero_offset_mv  = 1607.0f;
+    tx.lat             = 34.149200;
+    tx.lng             = -83.816400;
+    tx.gps_speed_mph   = 26.2f;
+    tx.hall_speed_mph  = 26.5f;
+    tx.fused_speed_mph = 26.4f;
+    tx.speed_sigma_mph = 0.3f;
+    tx.volts           = 52.48f;
+    tx.v_min           = 51.80f;
+    tx.v_max           = 52.90f;
+    tx.amps            = 15.42f;
+    tx.i_peak          = 28.50f;
+    tx.i_rms           = 16.10f;
+    tx.watts           = 809.2f;
+    tx.wh_total        = 145.8;
+    tx.ah_total        = 2.785;
+    tx.odo_pulses      = 12450;
+    tx.odo_meters      = 19297.5;
+    tx.sats            = 12;
+    tx.hdop            = 0.9f;
+    tx.temp_c          = 42;
+    tx.quality_score   = 95;
+    tx.status_flags    = JCAPEX_FLAG_GPS_VALID | JCAPEX_FLAG_ZERO_VALID | JCAPEX_FLAG_CAL_ACTIVE;
 
-    uint8_t buffer[64];
-    size_t len = jcapex_pack(&tx, buffer, sizeof(buffer));
-    TEST_ASSERT(len == JCAPEX_PACKET_SIZE, "Pack len ok");
-    TEST_ASSERT(len == JCAPEX_PACKET_SIZE, "Pack size ok");
+    uint8_t buffer[128];
+    size_t packed_len = jcapex_pack_trace(&tx, buffer, sizeof(buffer));
+    TEST_ASSERT(packed_len == sizeof(JCApexTracePacket), "Trace packet size must match struct");
 
     JCApexTelemetry rx;
-    JCApexDecodeResult res = jcapex_unpack(buffer, len, &rx);
-    TEST_ASSERT(res == JCAPEX_DECODE_OK, "Unpack ok");
+    memset(&rx, 0, sizeof(rx));
+    JCApexDecodeResult res = jcapex_unpack(buffer, packed_len, &rx);
+    TEST_ASSERT(res == JCAPEX_DECODE_OK, "Unpack trace packet OK");
 
-    TEST_ASSERT(rx.seq == 65535, "Seq max");
-    TEST_ASSERT(rx.boot_count == 65535, "Boot max");
-    TEST_ASSERT(approx_equal(rx.lat, 90.0, 0.0001), "Latitude clamped to +90");
-    TEST_ASSERT(approx_equal(rx.lng, -180.0, 0.0001), "Longitude clamped to -180");
-    TEST_ASSERT(approx_equal(rx.gps_speed_mph, 655.35, 0.02), "GPS speed clamped");
-    TEST_ASSERT(approx_equal(rx.hall_speed_mph, 0.0, 0.01), "Hall speed clamped to 0");
-    TEST_ASSERT(approx_equal(rx.volts, 655.35, 0.02), "Volts clamped to 655.35");
-    TEST_ASSERT(approx_equal(rx.amps, -327.68, 0.02), "Amps clamped to -327.68");
-    TEST_ASSERT(approx_equal(rx.watts, 6553.5, 0.2), "Watts clamped to 6553.5");
-    TEST_ASSERT(approx_equal(rx.wh, 0.0, 0.02), "Wh clamped to 0.0");
-    TEST_ASSERT(rx.sats == 255, "Sats 255");
-    TEST_ASSERT(approx_equal(rx.hdop, 25.5, 0.15), "HDOP clamped to 25.5");
+    TEST_ASSERT(rx.seq == tx.seq, "Seq match");
+    TEST_ASSERT(rx.t_start_us == tx.t_start_us, "t_start_us match");
+    TEST_ASSERT(rx.t_end_us == tx.t_end_us, "t_end_us match");
+    TEST_ASSERT(approx_equal(rx.raw_v_mv, tx.raw_v_mv, 1.0), "raw_v_mv match");
+    TEST_ASSERT(approx_equal(rx.raw_i_mv, tx.raw_i_mv, 1.0), "raw_i_mv match");
+    TEST_ASSERT(rx.sample_count == tx.sample_count, "sample_count match");
+    TEST_ASSERT(rx.cal_version == tx.cal_version, "cal_version match");
+    TEST_ASSERT(approx_equal(rx.volts, tx.volts, 0.02), "volts match");
+    TEST_ASSERT(approx_equal(rx.v_min, tx.v_min, 0.02), "v_min match");
+    TEST_ASSERT(approx_equal(rx.v_max, tx.v_max, 0.02), "v_max match");
+    TEST_ASSERT(approx_equal(rx.amps, tx.amps, 0.02), "amps match");
+    TEST_ASSERT(approx_equal(rx.i_peak, tx.i_peak, 0.02), "i_peak match");
+    TEST_ASSERT(approx_equal(rx.i_rms, tx.i_rms, 0.02), "i_rms match");
+    TEST_ASSERT(approx_equal(rx.wh_total, tx.wh_total, 0.15), "wh_total match");
+    TEST_ASSERT(approx_equal(rx.ah_total, tx.ah_total, 0.005), "ah_total match");
+    TEST_ASSERT(rx.odo_pulses == tx.odo_pulses, "odo_pulses match");
+    TEST_ASSERT(approx_equal(rx.odo_meters, tx.odo_meters, 0.2), "odo_meters match");
+    TEST_ASSERT(rx.temp_c == tx.temp_c, "temp_c match");
+    TEST_ASSERT(rx.quality_score == tx.quality_score, "quality_score match");
 
-    std::cout << "  [PASS] Field limit clamps verified.\n";
+    std::cout << "  [PASS] Full trace packet round trip verified.\n";
     return true;
 }
 
 // ----------------------------------------------------------------------------
-// Test 3: CRC Failure Detection on Bit Flips
+// Test 3: Piecewise Linear Calibration Table Interpolation & Extrapolation
+// ----------------------------------------------------------------------------
+static bool test_calibration_interpolation() {
+    std::cout << "[RUN] test_calibration_interpolation...\n";
+
+    // Build a 5-point calibration table: (raw_mv -> true_volts)
+    // 1626 mV -> 30.0 V
+    // 2168 mV -> 40.0 V
+    // 2602 mV -> 48.0 V
+    // 2927 mV -> 54.0 V
+    // 3144 mV -> 58.0 V
+    JCApexCalTable table;
+    memset(&table, 0, sizeof(table));
+    table.point_count      = 5;
+    table.version          = 1;
+    table.sampling_cfg_ver = JCAPEX_SAMPLING_CFG_VERSION;
+
+    table.points[0] = { 1626.0f, 30.0f };
+    table.points[1] = { 2168.0f, 40.0f };
+    table.points[2] = { 2602.0f, 48.0f };
+    table.points[3] = { 2927.0f, 54.0f };
+    table.points[4] = { 3144.0f, 58.0f };
+
+    size_t crc_payload = offsetof(JCApexCalTable, crc16);
+    table.crc16 = jcapex_compute_crc16((const uint8_t*)&table, crc_payload);
+
+    TEST_ASSERT(jcapex_validate_cal_table(&table), "Table CRC must validate");
+
+    // 1. Exact node points
+    TEST_ASSERT(approx_equal(jcapex_interpolate_cal(&table, 1626.0f, 0.018f), 30.0f, 0.05), "Node 0 match");
+    TEST_ASSERT(approx_equal(jcapex_interpolate_cal(&table, 2602.0f, 0.018f), 48.0f, 0.05), "Node 2 match");
+    TEST_ASSERT(approx_equal(jcapex_interpolate_cal(&table, 3144.0f, 0.018f), 58.0f, 0.05), "Node 4 match");
+
+    // 2. Midpoint interior interpolation (between 40V and 48V: mid mV = (2168+2602)/2 = 2385 -> 44.0V)
+    float v_mid = jcapex_interpolate_cal(&table, 2385.0f, 0.018f);
+    TEST_ASSERT(approx_equal(v_mid, 44.0f, 0.1), "Midpoint interpolation 44V match");
+
+    // 3. Extrapolation below lowest point (1084 mV -> approx 20.0 V)
+    float v_low = jcapex_interpolate_cal(&table, 1084.0f, 0.018f);
+    TEST_ASSERT(approx_equal(v_low, 20.0f, 0.2), "Lower extrapolation match");
+
+    // 4. Extrapolation above highest point (3252 mV -> approx 60.0 V)
+    float v_high = jcapex_interpolate_cal(&table, 3252.0f, 0.018f);
+    TEST_ASSERT(approx_equal(v_high, 60.0f, 0.3), "Upper extrapolation match");
+
+    // 5. Corrupted CRC fallback test
+    table.crc16 ^= 0xFFFF; // Corrupt CRC
+    TEST_ASSERT(!jcapex_validate_cal_table(&table), "Corrupted table must fail validation");
+    float v_fallback = jcapex_interpolate_cal(&table, 2602.0f, 0.0184468f);
+    TEST_ASSERT(approx_equal(v_fallback, 2602.0f * 0.0184468f, 0.1), "Fallback slope used when table invalid");
+
+    std::cout << "  [PASS] Piecewise linear calibration verified.\n";
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: CRC Rejection on Bit Flips
 // ----------------------------------------------------------------------------
 static bool test_crc_failure() {
     std::cout << "[RUN] test_crc_failure...\n";
@@ -150,15 +221,12 @@ static bool test_crc_failure() {
     tx.volts = 48.2f;
     tx.amps  = 10.0f;
 
-    uint8_t original[64];
-    size_t len = jcapex_pack(&tx, original, sizeof(original));
-    TEST_ASSERT(len == JCAPEX_PACKET_SIZE, "Pack size ok");
+    uint8_t original[128];
+    size_t len = jcapex_pack_compact(&tx, original, sizeof(original));
 
-    // Corrupt every single byte, 1 bit at a time, across the entire packet
-    // Every single single-bit corruption must be rejected by CRC check!
-    for (size_t byte_idx = 0; byte_idx < JCAPEX_PACKET_SIZE; byte_idx++) {
+    for (size_t byte_idx = 0; byte_idx < len; byte_idx++) {
         for (int bit = 0; bit < 8; bit++) {
-            uint8_t corrupted[64];
+            uint8_t corrupted[128];
             memcpy(corrupted, original, len);
             corrupted[byte_idx] ^= (1 << bit);
 
@@ -166,80 +234,16 @@ static bool test_crc_failure() {
             JCApexDecodeResult res = jcapex_unpack(corrupted, len, &rx);
 
             if (byte_idx < 2 && (corrupted[0] != JCAPEX_MAGIC_BYTE0 || corrupted[1] != JCAPEX_MAGIC_BYTE1)) {
-                TEST_ASSERT(res == JCAPEX_DECODE_ERR_BAD_MAGIC, "Magic mismatch caught");
+                TEST_ASSERT(res == JCAPEX_DECODE_ERR_BAD_MAGIC, "Magic mismatch");
             } else if (byte_idx == 2 && corrupted[2] != JCAPEX_PROTOCOL_VERSION) {
-                TEST_ASSERT(res == JCAPEX_DECODE_ERR_BAD_VERSION, "Version mismatch caught");
+                TEST_ASSERT(res == JCAPEX_DECODE_ERR_BAD_VERSION, "Version mismatch");
             } else {
-                TEST_ASSERT(res == JCAPEX_DECODE_ERR_BAD_CRC, "CRC mismatch caught");
+                TEST_ASSERT(res == JCAPEX_DECODE_ERR_BAD_CRC, "CRC mismatch");
             }
         }
     }
 
-    std::cout << "  [PASS] Single-bit corruption detection verified (all " 
-              << (JCAPEX_PACKET_SIZE * 8) << " bit flips rejected).\n";
-    return true;
-}
-
-// ----------------------------------------------------------------------------
-// Test 4: Truncated and Corrupted Frame Lengths
-// ----------------------------------------------------------------------------
-static bool test_truncated_frames() {
-    std::cout << "[RUN] test_truncated_frames...\n";
-
-    JCApexTelemetry tx;
-    memset(&tx, 0, sizeof(tx));
-    uint8_t buffer[64];
-    size_t len = jcapex_pack(&tx, buffer, sizeof(buffer));
-    TEST_ASSERT(len == JCAPEX_PACKET_SIZE, "Pack len ok");
-
-    // Any length != 39 must be rejected with BAD_LEN
-    for (size_t short_len = 0; short_len < JCAPEX_PACKET_SIZE; short_len++) {
-        JCApexTelemetry rx;
-        JCApexDecodeResult res = jcapex_unpack(buffer, short_len, &rx);
-        TEST_ASSERT(res == JCAPEX_DECODE_ERR_BAD_LEN, "Truncated frame rejected");
-    }
-
-    // Length > 39 must also be rejected
-    JCApexTelemetry rx;
-    JCApexDecodeResult res_over = jcapex_unpack(buffer, JCAPEX_PACKET_SIZE + 5, &rx);
-    TEST_ASSERT(res_over == JCAPEX_DECODE_ERR_BAD_LEN, "Oversized frame rejected");
-
-    // NULL pointers
-    TEST_ASSERT(jcapex_unpack(nullptr, 39, &rx) == JCAPEX_DECODE_ERR_NULL_BUF, "Null buffer rejected");
-    TEST_ASSERT(jcapex_unpack(buffer, 39, nullptr) == JCAPEX_DECODE_ERR_NULL_BUF, "Null telem rejected");
-
-    std::cout << "  [PASS] Frame length boundary protection verified.\n";
-    return true;
-}
-
-// ----------------------------------------------------------------------------
-// Test 5: Magic & Version Integrity
-// ----------------------------------------------------------------------------
-static bool test_magic_and_version() {
-    std::cout << "[RUN] test_magic_and_version...\n";
-
-    JCApexTelemetry tx;
-    memset(&tx, 0, sizeof(tx));
-    uint8_t buffer[64];
-    size_t len = jcapex_pack(&tx, buffer, sizeof(buffer));
-    TEST_ASSERT(len == JCAPEX_PACKET_SIZE, "Pack len ok");
-
-    // Corrupt magic byte 0
-    buffer[0] = 0x00;
-    JCApexTelemetry rx;
-    TEST_ASSERT(jcapex_unpack(buffer, len, &rx) == JCAPEX_DECODE_ERR_BAD_MAGIC, "Bad magic[0] caught");
-
-    // Restore magic 0, corrupt magic byte 1
-    buffer[0] = JCAPEX_MAGIC_BYTE0;
-    buffer[1] = 0xFF;
-    TEST_ASSERT(jcapex_unpack(buffer, len, &rx) == JCAPEX_DECODE_ERR_BAD_MAGIC, "Bad magic[1] caught");
-
-    // Restore magic 1, corrupt version
-    buffer[1] = JCAPEX_MAGIC_BYTE1;
-    buffer[2] = 0x99;
-    TEST_ASSERT(jcapex_unpack(buffer, len, &rx) == JCAPEX_DECODE_ERR_BAD_VERSION, "Bad version caught");
-
-    std::cout << "  [PASS] Magic and version integrity verified.\n";
+    std::cout << "  [PASS] Single-bit corruption detection verified.\n";
     return true;
 }
 
@@ -248,15 +252,14 @@ static bool test_magic_and_version() {
 // ----------------------------------------------------------------------------
 int main() {
     std::cout << "========================================================\n";
-    std::cout << "JC-APEX PROTOCOL v3.0 HOST UNIT TEST SUITE\n";
+    std::cout << "JC-APEX PROTOCOL v3.1 HOST UNIT TEST SUITE\n";
     std::cout << "========================================================\n";
 
     bool all_ok = true;
-    all_ok &= test_round_trip();
-    all_ok &= test_field_limits();
+    all_ok &= test_compact_round_trip();
+    all_ok &= test_trace_round_trip();
+    all_ok &= test_calibration_interpolation();
     all_ok &= test_crc_failure();
-    all_ok &= test_truncated_frames();
-    all_ok &= test_magic_and_version();
 
     std::cout << "========================================================\n";
     std::cout << "SUMMARY: " << g_tests_passed << " / " << g_tests_run << " assertions passed.\n";

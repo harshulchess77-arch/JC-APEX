@@ -152,11 +152,14 @@ def run_unit_test():
     assert bridge.last_packet_id == 10, f"Heartbeat corrupted last_packet_id: {bridge.last_packet_id}"
     print("[+] Successfully processed receiver heartbeat status frame without collision.")
 
-    # 3. Clean up test csv
+    # 3. Clean up test csv and raw log
     bridge.stop()
     if os.path.exists(bridge.csv_backup):
         os.remove(bridge.csv_backup)
         print(f"[+] Cleaned up test CSV: {bridge.csv_backup}")
+    if hasattr(bridge, "raw_log_path") and os.path.exists(bridge.raw_log_path):
+        os.remove(bridge.raw_log_path)
+        print(f"[+] Cleaned up test raw log: {bridge.raw_log_path}")
 
     print(">>> GATEWAY COMPATIBILITY TEST PASSED CLEANLY <<<")
     return True

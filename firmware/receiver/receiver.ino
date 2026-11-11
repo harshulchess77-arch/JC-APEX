@@ -157,7 +157,7 @@ void updateOLED() {
     display.drawLine(0, 9, 127, 9, SSD1306_WHITE);
 
     display.setCursor(0, 12);
-    display.printf("%5.1fV | %5.2fA | %.0fWh", lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh);
+    display.printf("%5.1fV | %5.2fA | %.0fWh", lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh_total);
 
     display.setCursor(0, 24);
     display.setTextSize(2);
@@ -188,7 +188,7 @@ void updateOLED() {
 
     // Row 1: Electricals
     display.setCursor(0, 12);
-    display.printf("%5.1fV | %5.2fA | %.0fWh", lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh);
+    display.printf("%5.1fV | %5.2fA | %.0fWh", lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh_total);
 
     // Row 2: Power (Large text)
     display.setCursor(0, 24);
@@ -235,7 +235,7 @@ void updateOLED() {
       display.printf("Silent for: %lu seconds\n", ageSeconds);
       display.setCursor(0, 45);
       display.printf("Last: %.1fV | %.1fA | %.0fWh",
-                     lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh);
+                     lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh_total);
     }
 
     display.setCursor(0, 55);
@@ -302,18 +302,21 @@ void processIncomingPacket(const uint8_t* buffer, size_t length) {
 
   // Serialize high-speed JSON for Python Pit Gateway
   // Format maintains 100% backward compatibility with all legacy gateway keys,
-  // and adds v3.0 extended diagnostics keys.
-  char jsonBuf[384];
+  // and adds v3.0 extended diagnostics keys for trace packets.
+  char jsonBuf[512];
   snprintf(jsonBuf, sizeof(jsonBuf),
            "{\"id\":%u,\"amps\":%.2f,\"volts\":%.2f,\"watts\":%.1f,\"wh\":%.1f,"
            "\"speed_h\":%.1f,\"speed_g\":%.1f,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%u,"
            "\"rssi\":%d,\"snr\":%.1f,\"seq\":%u,\"boot\":%u,\"uptime_ms\":%lu,"
-           "\"utc\":%lu,\"hdop\":%.1f,\"flags\":%u,\"loss_pct\":%.1f,\"rx_ms\":%lu}\n",
+           "\"utc\":%lu,\"hdop\":%.1f,\"flags\":%u,\"loss_pct\":%.1f,\"rx_ms\":%lu,"
+           "\"raw_v_mv\":%.1f,\"raw_i_mv\":%.1f,\"v_min\":%.2f,\"v_max\":%.2f,"
+           "\"i_peak\":%.2f,\"i_rms\":%.2f,\"ah\":%.3f,\"odo_m\":%.1f,"
+           "\"speed_fused\":%.1f,\"speed_conf\":%.1f,\"temp\":%d,\"quality\":%u}\n",
            telem.seq,
            telem.amps,
            telem.volts,
            telem.watts,
-           telem.wh,
+           telem.wh_total,
            telem.hall_speed_mph,
            telem.gps_speed_mph,
            telem.lat,
@@ -328,7 +331,19 @@ void processIncomingPacket(const uint8_t* buffer, size_t length) {
            telem.hdop,
            telem.status_flags,
            lossPct,
-           nowMs);
+           nowMs,
+           telem.raw_v_mv,
+           telem.raw_i_mv,
+           telem.v_min,
+           telem.v_max,
+           telem.i_peak,
+           telem.i_rms,
+           telem.ah_total,
+           telem.odo_meters,
+           telem.fused_speed_mph,
+           telem.speed_sigma_mph,
+           telem.temp_c,
+           telem.quality_score);
 
   Serial.print(jsonBuf);
 }
@@ -432,28 +447,46 @@ void serviceSimulationEngine() {
   lastKnownTelem.lat            = lat;
   lastKnownTelem.lng            = lng;
   lastKnownTelem.gps_speed_mph  = spd - 0.2f;
-  lastKnownTelem.hall_speed_mph = spd;
-  lastKnownTelem.volts          = volts;
-  lastKnownTelem.amps           = amps;
-  lastKnownTelem.watts          = watts;
-  lastKnownTelem.wh             = wh;
-  lastKnownTelem.sats           = 10;
-  lastKnownTelem.hdop           = 1.1f;
-  lastKnownTelem.status_flags   = JCAPEX_FLAG_GPS_VALID | JCAPEX_FLAG_ZERO_VALID | JCAPEX_FLAG_HALL_VALID;
-  lastKnownTelem.rssi           = -74;
-  lastKnownTelem.snr            = 9.5f;
+  lastKnownTelem.hall_speed_mph  = spd;
+  lastKnownTelem.fused_speed_mph = spd;
+  lastKnownTelem.speed_sigma_mph = 0.4f;
+  lastKnownTelem.volts           = volts;
+  lastKnownTelem.v_min           = volts - 0.2f;
+  lastKnownTelem.v_max           = volts + 0.2f;
+  lastKnownTelem.amps            = amps;
+  lastKnownTelem.i_peak          = amps * 1.15f;
+  lastKnownTelem.i_rms           = amps;
+  lastKnownTelem.watts           = watts;
+  lastKnownTelem.wh_total        = wh;
+  lastKnownTelem.ah_total        = amps * ((float)simSeq * 0.2f / 3600.0f);
+  lastKnownTelem.odo_meters      = (double)simSeq * 5.0;
+  lastKnownTelem.sats            = 10;
+  lastKnownTelem.hdop            = 1.1f;
+  lastKnownTelem.temp_c          = 28;
+  lastKnownTelem.quality_score   = 99;
+  lastKnownTelem.raw_v_mv        = (volts / 18.447f) * 1000.0f;
+  lastKnownTelem.raw_i_mv        = 1650.0f + (amps * 14.14f);
+  lastKnownTelem.status_flags    = JCAPEX_FLAG_GPS_VALID | JCAPEX_FLAG_ZERO_VALID | JCAPEX_FLAG_HALL_VALID;
+  lastKnownTelem.rssi            = -74;
+  lastKnownTelem.snr             = 9.5f;
 
   totalPacketsOk++;
   lastPacketRxMs = nowMs;
 
-  char jsonBuf[384];
+  char jsonBuf[512];
   snprintf(jsonBuf, sizeof(jsonBuf),
            "{\"id\":%u,\"amps\":%.2f,\"volts\":%.2f,\"watts\":%.1f,\"wh\":%.1f,"
            "\"speed_h\":%.1f,\"speed_g\":%.1f,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%u,"
            "\"rssi\":%d,\"snr\":%.1f,\"seq\":%u,\"boot\":%u,\"uptime_ms\":%lu,"
-           "\"utc\":%lu,\"hdop\":%.1f,\"flags\":%u,\"loss_pct\":0.0,\"rx_ms\":%lu}\n",
+           "\"utc\":%lu,\"hdop\":%.1f,\"flags\":%u,\"loss_pct\":0.0,\"rx_ms\":%lu,"
+           "\"raw_v_mv\":%.1f,\"raw_i_mv\":%.1f,\"v_min\":%.2f,\"v_max\":%.2f,"
+           "\"i_peak\":%.2f,\"i_rms\":%.2f,\"ah\":%.3f,\"odo_m\":%.1f,"
+           "\"speed_fused\":%.1f,\"speed_conf\":%.1f,\"temp\":%d,\"quality\":%u}\n",
            simSeq, amps, volts, watts, wh, spd, spd - 0.2f, lat, lng, 10,
-           -74, 9.5f, simSeq, 1, nowMs, 14350000UL, 1.1f, lastKnownTelem.status_flags, nowMs);
+           -74, 9.5f, simSeq, 1, nowMs, 14350000UL, 1.1f, lastKnownTelem.status_flags, nowMs,
+           lastKnownTelem.raw_v_mv, lastKnownTelem.raw_i_mv, lastKnownTelem.v_min, lastKnownTelem.v_max,
+           lastKnownTelem.i_peak, lastKnownTelem.i_rms, lastKnownTelem.ah_total, lastKnownTelem.odo_meters,
+           lastKnownTelem.fused_speed_mph, lastKnownTelem.speed_sigma_mph, lastKnownTelem.temp_c, lastKnownTelem.quality_score);
 
   Serial.print(jsonBuf);
 }
@@ -541,7 +574,7 @@ void loop() {
   if (packetReadyFlag) {
     packetReadyFlag = false;
 
-    uint8_t rxBuffer[64];
+    uint8_t rxBuffer[128];
     int state = radio.readData(rxBuffer, sizeof(rxBuffer));
     if (state == RADIOLIB_ERR_NONE) {
       size_t packetLen = radio.getPacketLength();

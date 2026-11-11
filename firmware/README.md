@@ -167,3 +167,50 @@ Both nodes support live configuration via USB Serial at **115200 baud** (Newline
 | `SIM_OFF` | `SIM_OFF` | Disables simulation mode, returning to live LoRa receiver. |
 | `REBOOT` | `REBOOT` | Software reboot of the receiver MCU. |
 
+---
+
+## 6. Emergency Recovery & ROM Bootloader (P1 & P2 Protection)
+
+If flashing is interrupted or firmware enters an unrecoverable state:
+1. **Force ESP32-S3 ROM Bootloader**:
+   - Press and hold the **BOOT / PRG button (GPIO 0)**.
+   - Momentarily press (tap) the **RST button**.
+   - Release the **BOOT / PRG button**.
+   - The ESP32-S3 enters the hardware ROM bootloader mode (always present in internal silicon ROM, cannot be bricked).
+2. **Flash Known-Good Fallback Firmware (Within 5 Minutes)**:
+   - Git tag: `fw-fallback-known-good`
+   - Location: `firmware/fallback/transmitter/` and `firmware/fallback/receiver/`
+   - These builds contain the original proven v2.1 code with ONLY the `radio.begin()` retry defect fixed (`state = -1`).
+   - Upload via Arduino IDE or `arduino-cli`:
+     ```bash
+     arduino-cli compile --fqbn esp32:esp32:heltec_wifi_lora_32_V3 firmware/fallback/transmitter -u -p COMx
+     ```
+
+---
+
+## 7. Safe Mode Protection (P3 Protection)
+
+The firmware tracks boot cycles across resets in RTC memory:
+- If **3 resets occur within 30 seconds** (e.g. brownout under load, hardware watchdog panic, or software fault), the node automatically boots into **SAFE MODE**.
+- In Safe Mode:
+  - All NVS flash writes are disabled to protect flash endurance and prevent wear/corruption.
+  - Conservative theoretical default calibration parameters are used.
+  - The OLED pit/car monitor displays `*** SAFE MODE ACTIVE ***`.
+  - Serial emits an emergency alert JSON describing the crash history.
+  - Standard minimal telemetry continues transmitting so race data is never lost.
+
+---
+
+## 8. Post-Race Data Reprocessing Toolchain (T1 & T7 Traceability)
+
+Every telemetry frame captures raw uncalibrated ADC millivolts (`raw_v_mv`, `raw_i_mv`), zero offset, and microsecond timestamps. If a superior calibration is obtained after the race, the entire dataset can be reprocessed:
+
+```bash
+# Reprocess race log with new calibration table:
+python gateway/reprocess_telemetry.py --raw sessions/raw_serial_SES_xxx.log --cal cal.json --out corrected.csv
+
+# Replay recorded session through gateway / web dashboard at selectable speed:
+python gateway/replay_telemetry.py --file sessions/raw_serial_SES_xxx.log --speed 2.0
+```
+
+

@@ -80,12 +80,14 @@ class UnifiedTelemetryBridge:
 
         self.live_upload_enabled = self.mode == "online"
 
-        # Local CSV session backup
+        # Local CSV session backup & Append-Only Raw Serial Log (T1 Traceability)
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.session_id = f"SES_{timestamp_str}"
         os.makedirs("sessions", exist_ok=True)
         self.csv_backup = os.path.join("sessions", f"session_{self.session_id}.csv")
+        self.raw_log_path = os.path.join("sessions", f"raw_serial_{self.session_id}.log")
         self._init_csv_backup()
+        print(f"[RAW LOG] Immutable raw serial log: {self.raw_log_path}")
 
         # Non-blocking background upload queue & worker thread
         self.upload_queue = queue.Queue(maxsize=500)
@@ -266,6 +268,14 @@ class UnifiedTelemetryBridge:
         }
 
     def process_line(self, raw_line):
+        # T1 Traceability: Log raw line verbatim BEFORE any decoding/filtering
+        if hasattr(self, "raw_log_path") and self.raw_log_path:
+            try:
+                with open(self.raw_log_path, "a", encoding="utf-8") as f_raw:
+                    f_raw.write(f"{datetime.now(timezone.utc).isoformat()},{raw_line.strip()}\n")
+            except Exception as e:
+                pass
+
         if not raw_line.startswith("{") or not raw_line.endswith("}"):
             return
 
