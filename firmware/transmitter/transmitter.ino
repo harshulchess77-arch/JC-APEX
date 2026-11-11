@@ -1,1307 +1,879 @@
 /**
  * ============================================================================
- * JC-APEX ELECTRATHON TELEMETRY SYSTEM — TRANSMITTER (TX) FIRMWARE v3.1
+ * JC-APEX TELEMETRY — TRANSMITTER (CAR NODE) v3.0 — FROZEN HARDWARE
  * ============================================================================
- * Target MCU : Heltec WiFi LoRa 32 (V3) [ESP32-S3 + Semtech SX1262]
- * Hard Rule  : FROZEN HARDWARE — Zero hardware or pin changes.
- * Architecture:
- *   Core 0: High-rate (500 Hz) continuous ADC sampling, S&H charge-kick mitigation,
- *           Hampel spike filtering, double-precision trapezoidal Wh/Ah integration.
- *   Core 1: LoRa async transmission (5 Hz), OLED 400kHz fast-mode refresh (3 Hz),
- *           TinyGPSPlus parsing, interactive serial CLI, Safe Mode watchdog.
+ * Board : Heltec WiFi LoRa 32 (V3) — ESP32-S3 + SX1262 + SSD1306
+ * Sensors: 48V pack divider 820k/47k on GPIO19 (ADC2_CH8, ADC_11db)
+ *          GPS module on UART1 (RX GPIO20, TX GPIO26) @ 115200 baud
+ * Radio : SX1262 LoRa 905.2 MHz / BW 250 kHz / SF9 / CR 4/7 / sync 0x12
+ * Packet: 40-byte binary JCApexPacket (see ../common/jcapex_protocol.h)
+ *
+ * SERIAL COMMANDS (USB 115200, newline terminated):
+ *   STATUS | DIAG | REBOOT
+ *   CALV <true_volts>   record calibration point at current reading
+ *   CAL_LIST | CAL_DEL <n> | CAL_CLEAR | CAL_LEGACY | CAL_TABLE
+ *
+ * !!! NEVER transmit without an antenna attached (PA damage). !!!
  * ============================================================================
  */
 
-#include <Arduino.h>
-#include <Wire.h>
-#include <Preferences.h>
-#include <RadioLib.h>
+#include <heltec_unofficial.h>
 #include <TinyGPSPlus.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <Preferences.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 
-#include "esp_task_wdt.h"
-#include "esp_system.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-
-#include "config.h"
 #include "../common/jcapex_protocol.h"
+#include "config.h"
 
-// ============================================================================
-// 1. HARDWARE INSTANCES & DATA STRUCTURES
-// ============================================================================
+// ---------------------------------------------------------------------------
+// GLOBALS
+// ---------------------------------------------------------------------------
 
-Adafruit_SSD1306 display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, PIN_OLED_RST);
-SX1262 radio = new Module(PIN_LORA_NSS, PIN_LORA_DIO1, PIN_LORA_NRST, PIN_LORA_BUSY);
+HardwareSerial GPSSerial(1);
 TinyGPSPlus gps;
 Preferences prefs;
-Preferences prefsSafe;
 
-// Safe Mode State
-bool     isSafeMode               = false;
-uint16_t rapidResetCount          = 0;
+// --- ADC sampler (dedicated task, core 0) -----------------------------------
+static volatile int32_t  adc_ring[ADC_RING_SIZE];
+static volatile uint32_t adc_head = 0;
+static volatile uint32_t adc_total = 0;
+static volatile uint32_t adc_errors = 0;
+static TaskHandle_t     adc_task_handle = NULL;
 
-// Runtime Calibration State (NVS-backed)
-struct RuntimeConfig {
-  float          voltMultiplier;        // Default linear fallback multiplier
-  float          currDividerRatio;      // SensorVolts = PinVolts * currDividerRatio
-  float          currZeroSensorV;       // Calibrated zero baseline (sensor Vout at 0A)
-  float          currZeroBaselineV;     // Factory saved zero baseline before drift
-  float          currMvPerAmp;          // Default linear sensitivity (mV/A)
-  float          wheelCircumferenceM;   // Wheel circumference in meters
-  float          pulsesPerRev;          // Number of magnets per revolution
-  bool           allowSignedCurrent;    // True = signed (regen); False = abs
-  bool           zeroCalibrated;        // True if zero baseline is calibrated
-  JCApexCalTable voltTable;             // Multi-point voltage table
-  JCApexCalTable currTable;             // Multi-point current table
-} cal;
+// --- GPS state ---------------------------------------------------------------
+static char     gps_proto = 0;          // 0 unknown, 'N' NMEA, 'U' UBX
+static bool     gps_ubx_nmea_sent = false;
+static uint32_t gps_first_byte_ms = 0;
+static bool     gps_nmea_seen = false;
+static uint32_t nmea_sentences = 0;     // successfully parsed NMEA sentences
+static double   odo_meters = 0.0;
+static double   odo_last_lat = 0.0, odo_last_lng = 0.0;
+static bool     odo_have_last = false;
+static uint32_t nmea_rx_bytes = 0;
 
-// Telemetry State & Accumulators
-uint16_t sequenceNumber           = 0;
-uint16_t bootCounter              = 0;
-esp_reset_reason_t resetReason;
-bool     oledReady                = false;
-bool     abDiagModeActive         = false;
-bool     calLogModeActive         = false;
+// --- TX state -----------------------------------------------------------------
+static volatile bool tx_irq_flag = false;   // set by DIO1 ISR callback
+static volatile bool tx_done = false;
+static bool     tx_in_flight = false;
+static uint32_t tx_start_ms = 0;
+static uint16_t tx_seq = 0;
+static uint32_t tx_ok = 0, tx_err = 0, tx_timeout = 0;
+static int16_t  radio_state = 0;
+static bool     radio_ok = false;
 
-// Processed Telemetry Variables
-float    rawBattPinVolts          = 0.0f;
-float    rawCurrPinVolts          = 0.0f;
-float    batteryVolts             = 0.0f;
-float    currentAmps              = 0.0f;
-float    smoothedAmps             = 0.0f;
-float    powerWatts               = 0.0f;
-float    speedHallMph             = 0.0f;
-float    speedGpsMph              = 0.0f;
-float    fusedSpeedMph            = 0.0f;
-float    speedSigmaMph            = 0.2f;
-uint16_t activeStatusFlags        = 0;
-uint8_t  dataQualityScore         = 100;
+// --- Calibration ---------------------------------------------------------------
+static JCApexCalTable cal_table;
+static bool     cal_table_loaded = false;
+static uint8_t  cal_mode = CAL_MODE_LEGACY;   // default: legacy formula
+static uint8_t  cal_id_active = 0;
 
-// Cumulative Energy & Distance Accumulators (Double Precision, strictly totals)
-double   cumulativeWh             = 0.0;
-double   cumulativeAh             = 0.0;
-double   cumulativeOdoMeters      = 0.0;
-uint32_t cumulativeEnergyWindows  = 0;
-double   lastSavedWh              = 0.0;
+// --- System state --------------------------------------------------------------
+static uint16_t boot_count = 0;
+static bool     safe_mode = false;
+static esp_reset_reason_t reset_reason = ESP_RST_UNKNOWN;
+static const char* reset_reason_str = "UNKNOWN";
+static uint8_t  oled_page = 0;
+static uint32_t oled_last_update = 0;
+static float    last_volts_display = 0.0f;
+static uint16_t last_raw_mv_display = 0;
 
-// Hall Speed Sensor ISR State (Volatile)
-volatile uint32_t isrLastPulseUs  = 0;
-volatile uint32_t isrPulseIntervalUs = 0;
-volatile uint32_t isrTotalPulses  = 0;
-float    lastHallFilteredMph      = 0.0f;
-uint32_t lastHallPulseTimestampUs = 0;
+// --- Command line reader ---------------------------------------------------------
+static char     cmd_buf[96];
+static uint8_t  cmd_len = 0;
 
-// High-Rate Core 0 ADC Sampling Shared Buffer & Task
-TaskHandle_t adcTaskHandle        = NULL;
-portMUX_TYPE adcMux               = portMUX_INITIALIZER_UNLOCKED;
+// --- Window stats (computed at TX time) -------------------------------------------
+#define VOLT_WINDOW_MS   250
+#define VOLT_WINDOW_SAMPLES ((VOLT_WINDOW_MS * ADC_SAMPLE_RATE_HZ) / 1000)
+static int32_t  win_samples[VOLT_WINDOW_SAMPLES];
 
-struct AdcSampleWindow {
-  uint32_t t_start_us;
-  uint32_t t_end_us;
-  uint32_t count;
-  float    sum_v_mv;
-  float    sum_i_mv;
-  float    min_v_mv;
-  float    max_v_mv;
-  float    peak_i_mv;
-  float    sum_sq_i;
-} windowCurrent, windowPublished;
+// ---------------------------------------------------------------------------
+// SMALL UTILITIES
+// ---------------------------------------------------------------------------
 
-// LoRa Non-blocking Async TX State
-volatile bool loraTxDoneFlag      = false;
-bool          loraTransmitting    = false;
-uint32_t      loraTxStartMs       = 0;
-int           lastLoraState       = RADIOLIB_ERR_NONE;
-uint32_t      txOkCount           = 0;
-uint32_t      txErrCount          = 0;
-uint32_t      txTimeoutCount      = 0;
-uint8_t       txWireBuffer[128];
-
-// Timing Schedulers
-uint32_t lastTelemetryMs          = 0;
-uint32_t lastWhSaveMs             = 0;
-uint32_t lastOledRefreshMs        = 0;
-uint32_t lastCalLogMs             = 0;
-
-// UI & Button Navigation
-uint8_t  oledCurrentPage          = 0;
-uint32_t btnPressStartMs          = 0;
-bool     btnWasDown               = false;
-bool     zeroConfirmationActive   = false;
-uint32_t zeroConfirmExpiresMs     = 0;
-
-// Non-blocking Serial Command Buffer
-char     serialLineBuffer[64];
-uint8_t  serialLinePos            = 0;
-
-// Forward Declarations
-void     saveCalibrationToFlash();
-void     zeroCurrentSensor(bool saveToNvs);
-void     renderOLED();
-void     showFatalErrorOLED(const char* title, int errorCode);
-void     printCalibrationStatus();
-void     printAbDiagComparison();
-
-// ============================================================================
-// 2. INTERRUPT SERVICE ROUTINES (ISRs)
-// ============================================================================
-
-void IRAM_ATTR onHallPulseISR() {
-  uint32_t nowUs = micros();
-  uint32_t dtUs  = nowUs - isrLastPulseUs;
-
-  // Glitch rejection: fixed debounce lockout (20 ms)
-  if (dtUs >= HALL_DEBOUNCE_US) {
-    isrPulseIntervalUs = dtUs;
-    isrLastPulseUs     = nowUs;
-    isrTotalPulses++;
-  }
-}
-
-void IRAM_ATTR onLoraTxDoneISR() {
-  loraTxDoneFlag = true;
-}
-
-// ============================================================================
-// 3. HARDWARE WATCHDOG & SAFE MODE (P3)
-// ============================================================================
-
-void checkSafeModeBootGuard() {
-#if FEATURE_SAFE_MODE
-  prefsSafe.begin(NVS_NAMESPACE_SAFE, false);
-  uint32_t lastBootTime = prefsSafe.getUInt("last_boot", 0);
-  uint16_t resetCount   = prefsSafe.getUShort("rst_cnt", 0);
-  uint32_t nowEpoch     = (uint32_t)time(NULL);
-
-  // If successive boots occur rapidly (within 30 seconds)
-  if (millis() < 30000UL) {
-    resetCount++;
-    prefsSafe.putUShort("rst_cnt", resetCount);
-  } else {
-    resetCount = 1;
-    prefsSafe.putUShort("rst_cnt", resetCount);
-  }
-  prefsSafe.putUInt("last_boot", nowEpoch);
-  prefsSafe.end();
-
-  rapidResetCount = resetCount;
-  if (resetCount >= SAFE_MODE_RESET_THRESHOLD) {
-    isSafeMode = true;
-    Serial.println(F("\n********************************************************"));
-    Serial.printf(" [SAFE MODE ENGAGED] %u rapid reboots detected!\n", resetCount);
-    Serial.println(F(" Restoring default theoretical constants, disabling NVS writes."));
-    Serial.println(F(" Send 'SAFE_RESET' over serial to clear safe mode."));
-    Serial.println(F("********************************************************\n"));
-  }
-#endif
-}
-
-void clearSafeMode() {
-  prefsSafe.begin(NVS_NAMESPACE_SAFE, false);
-  prefsSafe.putUShort("rst_cnt", 0);
-  prefsSafe.end();
-  isSafeMode = false;
-  rapidResetCount = 0;
-  Serial.println(F("[SAFE MODE] Cleared by user command."));
-}
-
-void initHardwareWatchdog() {
-#if ESP_IDF_VERSION_MAJOR >= 5
-  esp_task_wdt_config_t twdt_config = {
-    .timeout_ms = WDT_TIMEOUT_SECONDS * 1000,
-    .idle_core_mask = 0,
-    .trigger_panic = true,
-  };
-  esp_task_wdt_reconfigure(&twdt_config);
-#else
-  esp_task_wdt_init(WDT_TIMEOUT_SECONDS, true);
-#endif
-  esp_task_wdt_add(NULL);
-}
-
-const char* getResetReasonString(esp_reset_reason_t r) {
-  switch (r) {
-    case ESP_RST_POWERON:   return "POWER_ON";
-    case ESP_RST_SW:        return "SOFTWARE";
-    case ESP_RST_PANIC:     return "CRASH_PANIC";
-    case ESP_RST_INT_WDT:   return "INT_WDT";
-    case ESP_RST_TASK_WDT:  return "TASK_WDT";
-    case ESP_RST_BROWNOUT:  return "BROWNOUT";
-    case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP";
-    default:                return "UNKNOWN";
-  }
-}
-
-// ============================================================================
-// 4. CORE 0 HIGH-RATE CONTINUOUS SAMPLING ENGINE (T4 & S4)
-// ============================================================================
-
-/**
- * Median of 3 readings for transient spike rejection.
- */
-static inline float median3(float a, float b, float c) {
-  if ((a <= b && b <= c) || (c <= b && b <= a)) return b;
-  if ((b <= a && a <= c) || (c <= a && a <= b)) return a;
-  return c;
-}
-
-/**
- * Continuous high-rate FreeRTOS sampling task pinned to Core 0.
- * Runs at 500 Hz (every 2000 us).
- * Mitigates the 44k source impedance charge-kick by inserting a 50us settling delay
- * and discarding the first 2 conversions after switching channels.
- */
-void adcSamplingTask(void* parameter) {
-  (void)parameter;
-  TickType_t lastWakeTime = xTaskGetTickCount();
-  const TickType_t frequency = pdMS_TO_TICKS(2); // 2 ms = 500 Hz
-
-  float vHist[3] = {0, 0, 0};
-  float iHist[3] = {0, 0, 0};
-  uint8_t hIdx = 0;
-
-  double prevSampleWatts = 0.0;
-  double prevSampleAmps  = 0.0;
-  uint32_t prevSampleUs  = micros();
-
-  while (true) {
-    uint32_t nowUs = micros();
-
-    // 1. Voltage Channel (GPIO 19, ADC2_CH8, 44.4k source impedance)
-    // Discard 2 conversions to flush sample-and-hold charge-kick
-    for (int d = 0; d < ADC_DISCARD_COUNT; d++) {
-      (void)analogReadMilliVolts(PIN_VOLTAGE_ADC);
+static const char* reset_reason_name(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:  return "POWERON";
+        case ESP_RST_EXT:      return "EXT";
+        case ESP_RST_SW:       return "SW";
+        case ESP_RST_PANIC:    return "PANIC";
+        case ESP_RST_INT_WDT:  return "INT_WDT";
+        case ESP_RST_TASK_WDT: return "TASK_WDT";
+        case ESP_RST_WDT:      return "WDT";
+        case ESP_RST_DEEPSLEEP:return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT: return "BROWNOUT";
+        case ESP_RST_SDIO:     return "SDIO";
+        default:               return "UNKNOWN";
     }
-    delayMicroseconds(ADC_SETTLING_DELAY_US);
-    float vMvRaw = (float)analogReadMilliVolts(PIN_VOLTAGE_ADC);
+}
 
-    // 2. Current Channel (GPIO 1, ADC1_CH0, WCS1600 divider)
-    for (int d = 0; d < ADC_DISCARD_COUNT; d++) {
-      (void)analogReadMilliVolts(PIN_CURRENT_ADC);
+// ---------------------------------------------------------------------------
+// ADC SAMPLER TASK — runs on core 0, never starved by radio/OLED work
+// ---------------------------------------------------------------------------
+static void adc_sampler_task(void* arg) {
+    (void)arg;
+    // Subscribe this task to the task watchdog; it feeds every iteration.
+    esp_task_wdt_add(NULL);
+    while (true) {
+        int32_t mv = analogReadMilliVolts(PIN_VOLTAGE_ADC);
+        uint32_t h = adc_head;
+        adc_ring[h] = mv;
+        adc_head = (h + 1) % ADC_RING_SIZE;
+        adc_total++;
+        if (mv < 0) adc_errors++;
+        esp_task_wdt_reset();
+        // ~500 Hz: delay in microseconds keeps jitter low
+        delayMicroseconds(ADC_SAMPLE_INTERVAL_US);
     }
-    delayMicroseconds(ADC_SETTLING_DELAY_US);
-    float iMvRaw = (float)analogReadMilliVolts(PIN_CURRENT_ADC);
+}
 
-    // 3. 3-point Median filter for spike rejection
-    vHist[hIdx] = vMvRaw;
-    iHist[hIdx] = iMvRaw;
-    hIdx = (hIdx + 1) % 3;
+// ---------------------------------------------------------------------------
+// WINDOW STATS: copy -> sort -> Hampel reject -> mean/min/max
+// ---------------------------------------------------------------------------
+static int cmp_i32(const void* a, const void* b) {
+    int32_t x = *(const int32_t*)a, y = *(const int32_t*)b;
+    return (x > y) - (x < y);
+}
 
-    float vMvFilt = median3(vHist[0], vHist[1], vHist[2]);
-    float iMvFilt = median3(iHist[0], iHist[1], iHist[2]);
+static uint16_t compute_window_stats(uint32_t* out_count, bool* out_clip,
+                                     uint16_t* out_min, uint16_t* out_max) {
+    // Snapshot the most recent N samples (single producer -> head is the tail)
+    uint32_t n = VOLT_WINDOW_SAMPLES;
+    if (n > ADC_RING_SIZE) n = ADC_RING_SIZE;
+    uint32_t head = adc_head;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t idx = (head + ADC_RING_SIZE - 1 - i) % ADC_RING_SIZE;
+        win_samples[i] = adc_ring[idx];
+    }
+    // valid samples only (analogReadMilliVolts returns -1 on error)
+    uint32_t valid = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (win_samples[i] >= 0) win_samples[valid++] = win_samples[i];
+    }
+    if (valid < 4) { *out_count = valid; *out_clip = false; *out_min = 0; *out_max = 0; return 0; }
 
-    // 4. Time-aligned physical quantity calculation
-    float sampleVolts = 0.0f;
-    if (jcapex_validate_cal_table(&cal.voltTable)) {
-      sampleVolts = jcapex_interpolate_cal(&cal.voltTable, vMvFilt, cal.voltMultiplier / 1000.0f);
+    // median via sort of a copy
+    static int32_t sorted[VOLT_WINDOW_SAMPLES];
+    memcpy(sorted, win_samples, valid * sizeof(int32_t));
+    qsort(sorted, valid, sizeof(int32_t), cmp_i32);
+    float median = (valid & 1) ? (float)sorted[valid / 2]
+                               : (float)(sorted[valid / 2 - 1] + sorted[valid / 2]) / 2.0f;
+
+    // Hampel: median absolute deviation, reject > 5*MAD (floor 25 mV to avoid
+    // rejecting everything on a very quiet signal)
+    static int32_t devs[VOLT_WINDOW_SAMPLES];
+    for (uint32_t i = 0; i < valid; i++) {
+        float d = fabsf((float)win_samples[i] - median);
+        devs[i] = (int32_t)d;
+    }
+    qsort(devs, valid, sizeof(int32_t), cmp_i32);
+    float mad = (valid & 1) ? (float)devs[valid / 2]
+                            : (float)(devs[valid / 2 - 1] + devs[valid / 2]) / 2.0f;
+    float thresh = 5.0f * mad;
+    if (thresh < 25.0f) thresh = 25.0f;
+
+    double sum = 0.0;
+    uint32_t kept = 0;
+    int32_t mn = INT32_MAX, mx = INT32_MIN;
+    bool clip = false;
+    for (uint32_t i = 0; i < valid; i++) {
+        float d = fabsf((float)win_samples[i] - median);
+        if (d > thresh) continue; // spike reject
+        sum += (double)win_samples[i];
+        kept++;
+        if (win_samples[i] < mn) mn = win_samples[i];
+        if (win_samples[i] > mx) mx = win_samples[i];
+        if (win_samples[i] > JCAPEX_CLIP_PIN_MV) clip = true;
+    }
+    if (kept == 0) { // pathological: fall back to plain mean of valid
+        for (uint32_t i = 0; i < valid; i++) sum += (double)win_samples[i];
+        kept = valid; mn = sorted[0]; mx = sorted[valid - 1];
+    }
+    *out_count = (uint16_t)kept;
+    *out_clip = clip;
+    *out_min = (uint16_t)(mn < 0 ? 0 : mn);
+    *out_max = (uint16_t)(mx < 0 ? 0 : mx);
+    return (uint16_t)(sum / (double)kept);
+}
+
+// ---------------------------------------------------------------------------
+// CALIBRATION (NVS-persisted table, wear-aware writes only on commands)
+// ---------------------------------------------------------------------------
+
+static void cal_load(void) {
+    memset(&cal_table, 0, sizeof(cal_table));
+    cal_table_loaded = false;
+    if (prefs.getBytes(NVS_KEY_CAL_TABLE, &cal_table, sizeof(cal_table)) == sizeof(cal_table)) {
+        if (jcapex_cal_valid(&cal_table)) {
+            cal_table_loaded = true;
+            cal_id_active = cal_table.cal_id;
+        } else {
+            Serial.println("[CAL] Stored table failed CRC/version check - using legacy");
+        }
+    }
+    cal_mode = prefs.getUChar(NVS_KEY_CAL_MODE, CAL_MODE_LEGACY);
+    if (cal_mode == CAL_MODE_TABLE && !cal_table_loaded) cal_mode = CAL_MODE_LEGACY;
+}
+
+static void cal_save(void) {
+    if (safe_mode) { Serial.println("[CAL] NVS writes disabled in SAFE MODE"); return; }
+    jcapex_cal_seal(&cal_table);
+    prefs.putBytes(NVS_KEY_CAL_TABLE, &cal_table, sizeof(cal_table));
+    prefs.putUChar(NVS_KEY_CAL_MODE, cal_mode);
+}
+
+/** Convert raw mean pin mV -> calibrated pack volts using active mode. */
+static float voltage_from_raw_mv(uint16_t raw_mv, bool* used_table) {
+    float pack_v = jcapex_raw_to_pack_v(raw_mv);
+    if (used_table) *used_table = false;
+    if (cal_mode == CAL_MODE_TABLE && cal_table_loaded) {
+        float v = jcapex_cal_lookup(&cal_table, raw_mv);
+        if (v >= 0.0f) { if (used_table) *used_table = true; return v; }
+    }
+    return jcapex_legacy_calibrate(pack_v);
+}
+
+// ---------------------------------------------------------------------------
+// GPS HELPERS
+// ---------------------------------------------------------------------------
+
+static void gps_detect_byte(uint8_t b) {
+    if (gps_proto != 0) return;
+    if (!gps_first_byte_ms) gps_first_byte_ms = millis();
+    static uint8_t ubx_sync_state = 0; // 0 none, 1 saw 0xB5
+    if (ubx_sync_state == 1) {
+        ubx_sync_state = 0;
+        if (b == 0x62) {
+            gps_proto = 'U';
+            Serial.println("[GPS] Module detected: u-blox UBX binary");
+            return;
+        }
+    }
+    if (b == '$') {
+        gps_proto = 'N';
+        Serial.println("[GPS] Module detected: NMEA (ASCII sentences)");
+    } else if (b == 0xB5) {
+        ubx_sync_state = 1;
+    }
+}
+
+/** Send volatile (RAM-layer only) UBX-CFG-MSG enabling all NMEA @1Hz on UART1.
+ *  Never saved to module flash. Harmless if module is not u-blox. */
+static void gps_ublox_enable_nmea(void) {
+    // UBX-CFG-MSG: class 0x06 id 0x01 len 3 payload {0xF0,0x00,0x01}
+    // msgClass=NMEA(0xF0) msgID=all(0x00) rate=1Hz (RAM layer only, volatile)
+    uint8_t out[11] = {0xB5,0x62,0x06,0x01,0x03,0x00,0xF0,0x00,0x01,0x00,0x00};
+    uint8_t ck_a = 0, ck_b = 0;
+    for (uint8_t i = 2; i <= 8; i++) { ck_a += out[i]; ck_b += ck_a; }
+    out[9] = ck_a; out[10] = ck_b;
+    GPSSerial.write(out, sizeof(out));
+    GPSSerial.flush();
+    Serial.println("[GPS] u-blox detected: enabled NMEA output (volatile, RAM only)");
+}
+
+static void gps_service(void) {
+    while (GPSSerial.available()) {
+        uint8_t b = (uint8_t)GPSSerial.read();
+        nmea_rx_bytes++;
+        gps_detect_byte(b);
+        if (b == '$') gps_nmea_seen = true;
+        if (gps.encode(b)) nmea_sentences++;
+    }
+    // If u-blox in UBX-only mode: no '$' sentences after 10 s -> enable NMEA once
+    if (gps_proto == 'U' && !gps_nmea_seen && !gps_ubx_nmea_sent &&
+        gps_first_byte_ms && (millis() - gps_first_byte_ms) > 10000) {
+        gps_ublox_enable_nmea();
+        gps_ubx_nmea_sent = true;
+    }
+    if (gps_proto == 0 && gps_first_byte_ms && (millis() - gps_first_byte_ms) > 20000) {
+        gps_proto = 'N'; // assume NMEA; most modules are
+        Serial.println("[GPS] No banner seen; assuming NMEA");
+    }
+}
+
+static bool gps_has_fix(void) {
+    return gps.location.isValid() && gps.location.age() < GPS_FIX_MAX_AGE_MS;
+}
+
+static float gps_hdop(void) {
+    return gps.hdop.isValid() ? gps.hdop.value() : 99.0f;
+}
+
+static uint8_t gps_sats(void) {
+    return gps.satellites.isValid() ? (uint8_t)gps.satellites.value() : 0;
+}
+
+static float gps_speed_mph(void) {
+    if (!gps.speed.isValid()) return 0.0f;
+    float mph = gps.speed.mph();
+    // treat <0.5 mph as 0 only when hdop is acceptable
+    if (mph < GPS_SPEED_ZERO_MPH && gps_hdop() <= GPS_MAX_HDOP_VALID) mph = 0.0f;
+    return mph;
+}
+
+static void gps_odometer_update(bool fix_valid, double lat, double lng) {
+    if (!fix_valid) return;
+    if (odo_have_last) {
+        // haversine, meters
+        double r = 6371000.0;
+        double dlat = (lat - odo_last_lat) * M_PI / 180.0;
+        double dlng = (lng - odo_last_lng) * M_PI / 180.0;
+        double a = sin(dlat/2)*sin(dlat/2) +
+                   cos(odo_last_lat*M_PI/180.0)*cos(lat*M_PI/180.0)*sin(dlng/2)*sin(dlng/2);
+        odo_meters += r * 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
+    }
+    odo_last_lat = lat; odo_last_lng = lng; odo_have_last = true;
+}
+
+// ---------------------------------------------------------------------------
+// RADIO
+// ---------------------------------------------------------------------------
+
+// DIO1 ISR: called on TX_DONE (and RX irqs if enabled). Keep it trivial.
+static void IRAM_ATTR dio1_isr(void) {
+    tx_irq_flag = true;
+}
+
+static int16_t radio_init_once(void) {
+    ConfigLoRa_t cfg;   // RadioLib 7.x: frequency in MHz, bandwidth in kHz
+    cfg.frequency       = LORA_FREQ_MHZ;
+    cfg.bandwidth       = LORA_BANDWIDTH_KHZ;
+    cfg.spreadingFactor = LORA_SPREADING_FACTOR;
+    cfg.codingRate      = LORA_CODING_RATE;
+    cfg.syncWord        = LORA_SYNC_WORD;
+    cfg.power           = LORA_TX_POWER_DBM;
+    cfg.preambleLength  = LORA_PREAMBLE_LEN;
+    return radio.begin(cfg);
+}
+
+static bool radio_init_with_retries(void) {
+    int16_t state = RADIOLIB_ERR_NONE;
+    for (int attempt = 0; attempt < RADIO_INIT_MAX_RETRIES; attempt++) {
+        state = radio_init_once();
+        if (state == RADIOLIB_ERR_NONE) { radio_ok = true; return true; }
+        Serial.printf("[RADIO] init attempt %d failed: %d\n", attempt + 1, state);
+        delay(RADIO_INIT_BACKOFF_MS << attempt); // exponential backoff
+    }
+    radio_ok = false;
+    return false;
+}
+
+static void radio_reinit(void) {
+    Serial.println("[RADIO] re-initializing...");
+    radio_ok = false;
+    tx_in_flight = false;
+    if (radio_init_with_retries()) {
+        radio.setDio1Action(dio1_isr);
+        Serial.println("[RADIO] recovered");
     } else {
-      sampleVolts = (vMvFilt / 1000.0f) * cal.voltMultiplier;
+        Serial.println("[RADIO] permanent failure - will retry on next TX");
     }
-    if (sampleVolts < VOLT_MIN_DEADBAND_VOLTS) sampleVolts = 0.0f;
+}
 
-    float sampleSensorV = (iMvFilt / 1000.0f) * cal.currDividerRatio;
-    float deltaV = sampleSensorV - cal.currZeroSensorV;
-    float sampleAmps = (deltaV * 1000.0f) / cal.currMvPerAmp;
+// ---------------------------------------------------------------------------
+// TELEMETRY PACKET BUILD + TX
+// ---------------------------------------------------------------------------
 
-    // Signed current handling
-    float filteredAmps = sampleAmps;
-    if (fabsf(filteredAmps) < CURR_DEADBAND_AMPS) filteredAmps = 0.0f;
-    if (!cal.allowSignedCurrent) filteredAmps = fabsf(filteredAmps);
+static void build_packet(uint8_t* out, uint16_t raw_mv, uint16_t volts_x100,
+                         uint16_t vmin_x100, uint16_t vmax_x100, uint16_t sample_count,
+                         bool adc_fault, bool volt_clipped, bool gps_valid, bool gps_stale,
+                         float volts_real) {
+    static JCApexPacket p; // static: avoid stack churn
+    memset(&p, 0, sizeof(p));
+    p.seq        = tx_seq++;
+    p.boot       = boot_count;
+    p.uptime_ms  = millis();
 
-    float sampleWatts = sampleVolts * filteredAmps;
-
-    // 5. Trapezoidal Energy & Charge Integration at 500 Hz (Double Precision)
-    if (prevSampleUs > 0 && nowUs > prevSampleUs) {
-      double dtHours = (double)(nowUs - prevSampleUs) / 3600000000.0;
-      double dWh = ((double)sampleWatts + prevSampleWatts) * 0.5 * dtHours;
-      double dAh = ((double)filteredAmps + prevSampleAmps) * 0.5 * dtHours;
-
-      if (dWh > 0.0) cumulativeWh += dWh;
-      cumulativeAh += dAh;
+    // GPS UTC HHMMSScc
+    if (gps.time.isValid()) {
+        p.gps_utc = (uint32_t)gps.time.hour() * 1000000UL +
+                    (uint32_t)gps.time.minute() * 10000UL +
+                    (uint32_t)gps.time.second() * 100UL +
+                    (uint32_t)gps.time.centisecond();
     }
-    prevSampleWatts = sampleWatts;
-    prevSampleAmps  = filteredAmps;
-    prevSampleUs    = nowUs;
 
-    // 6. Accumulate into current sample window
-    portENTER_CRITICAL(&adcMux);
-    if (windowCurrent.count == 0) {
-      windowCurrent.t_start_us = nowUs;
-      windowCurrent.min_v_mv   = vMvFilt;
-      windowCurrent.max_v_mv   = vMvFilt;
-      windowCurrent.peak_i_mv  = iMvFilt;
+    if (gps_valid) {
+        p.lat = (int32_t)lrint(gps.location.lat() * 1e7);
+        p.lng = (int32_t)lrint(gps.location.lng() * 1e7);
+    } else if (gps_stale && odo_have_last) {
+        // stale: send last known position flagged as stale, never as live
+        p.lat = (int32_t)lrint(odo_last_lat * 1e7);
+        p.lng = (int32_t)lrint(odo_last_lng * 1e7);
     }
-    windowCurrent.t_end_us = nowUs;
-    windowCurrent.count++;
-    windowCurrent.sum_v_mv += vMvFilt;
-    windowCurrent.sum_i_mv += iMvFilt;
-    if (vMvFilt < windowCurrent.min_v_mv)  windowCurrent.min_v_mv = vMvFilt;
-    if (vMvFilt > windowCurrent.max_v_mv)  windowCurrent.max_v_mv = vMvFilt;
-    if (fabsf(iMvFilt - (cal.currZeroSensorV / cal.currDividerRatio * 1000.0f)) >
-        fabsf(windowCurrent.peak_i_mv - (cal.currZeroSensorV / cal.currDividerRatio * 1000.0f))) {
-      windowCurrent.peak_i_mv = iMvFilt;
+
+    p.speed   = (uint16_t)lrintf(gps_speed_mph() * 100.0f);
+    uint32_t age_ms = gps.location.isValid() ? gps.location.age() : 0xFFFFFFFFUL;
+    p.fix_age = (age_ms == 0xFFFFFFFFUL) ? 255 : (uint8_t)min(age_ms / 50UL, 255UL);
+    p.hdop    = (uint8_t)lrintf(min(gps_hdop(), 25.4f) * 10.0f);
+    p.sats    = gps_sats();
+
+    p.volts = volts_x100;
+    p.vmin  = vmin_x100;
+    p.vmax  = vmax_x100;
+    p.raw_mv = raw_mv;
+    p.cal_id = cal_id_active;
+
+    uint8_t flags = 0;
+    if (gps_valid)  flags |= JCAPEX_FLAG_GPS_VALID;
+    if (gps_stale)  flags |= JCAPEX_FLAG_GPS_STALE;
+    if (volt_clipped) flags |= JCAPEX_FLAG_VOLT_CLIPPED;
+    if (adc_fault)  flags |= JCAPEX_FLAG_ADC_FAULT;
+    if (cal_mode == CAL_MODE_TABLE && cal_table_loaded) flags |= JCAPEX_FLAG_CALIBRATED;
+    if (volts_real < VOLT_LOW_ALARM) flags |= JCAPEX_FLAG_LOW_VOLTAGE;
+    if (safe_mode)  flags |= JCAPEX_FLAG_SAFE_MODE;
+    p.flags = flags;
+
+    (void)sample_count; // sample count reported on serial/OLED diagnostics
+    jcapex_encode(&p, out, sizeof(JCApexPacket));
+}
+
+static void transmit_tick(void) {
+    if (!radio_ok) { radio_reinit(); if (!radio_ok) return; }
+    if (tx_in_flight) {
+        if (tx_done || tx_irq_flag) {
+            // TX_DONE seen
+            tx_done = true; tx_in_flight = false; tx_ok++;
+            tx_irq_flag = false;
+            radio.standby();
+        } else if ((millis() - tx_start_ms) > TX_TIMEOUT_MS) {
+            tx_in_flight = false; tx_timeout++;
+            Serial.println("[TX] timeout waiting for TX_DONE - re-init radio");
+            radio_reinit();
+            return;
+        } else {
+            return; // still transmitting (~240 ms)
+        }
     }
-    float zeroDev = (iMvFilt / 1000.0f * cal.currDividerRatio) - cal.currZeroSensorV;
-    windowCurrent.sum_sq_i += (zeroDev * zeroDev);
-    portEXIT_CRITICAL(&adcMux);
+    if (tx_in_flight) return;
 
-    vTaskDelayUntil(&lastWakeTime, frequency);
-  }
-}
+    // --- sample window ---
+    uint32_t count; bool clip; uint16_t vmin, vmax;
+    uint16_t raw_mv = compute_window_stats(&count, &clip, &vmin, &vmax);
+    bool adc_fault = (adc_errors > 0 && count == 0);
+    if (count == 0) { raw_mv = 0; clip = false; vmin = vmax = 0; }
 
-// ============================================================================
-// 5. NVS FLASH PERSISTENCE (WEAR-AWARE & CRC-PROTECTED)
-// ============================================================================
+    bool used_table;
+    float volts_f = voltage_from_raw_mv(raw_mv, &used_table);
+    if (volts_f < 0.0f) volts_f = 0.0f;
+    if (volts_f > 655.35f) volts_f = 655.35f;
+    // window min/max in calibrated volts (scale raw min/max through same path)
+    bool ut2; float vmin_f = voltage_from_raw_mv((uint16_t)(vmin ? vmin : raw_mv), &ut2);
+    float vmax_f = voltage_from_raw_mv((uint16_t)(vmax ? vmax : raw_mv), &ut2);
+    if (vmin_f < 0) vmin_f = 0; if (vmax_f < 0) vmax_f = 0;
+    if (vmax_f > 655.35f) vmax_f = 655.35f; if (vmin_f > 655.35f) vmin_f = 655.35f;
 
-void loadCalibrationFromFlash() {
-  if (isSafeMode) {
-    // In Safe Mode, strictly enforce default theoretical constants
-    cal.voltMultiplier      = DEFAULT_VOLT_MULTIPLIER;
-    cal.currDividerRatio    = DEFAULT_CURR_DIVIDER;
-    cal.currZeroSensorV     = DEFAULT_CURR_ZERO_VOLTS;
-    cal.currZeroBaselineV   = DEFAULT_CURR_ZERO_VOLTS;
-    cal.currMvPerAmp        = DEFAULT_CURR_SENSITIVITY;
-    cal.wheelCircumferenceM = DEFAULT_WHEEL_CIRC_M;
-    cal.pulsesPerRev        = DEFAULT_PULSES_PER_REV;
-    cal.allowSignedCurrent  = false;
-    cal.zeroCalibrated      = false;
-    memset(&cal.voltTable, 0, sizeof(cal.voltTable));
-    memset(&cal.currTable, 0, sizeof(cal.currTable));
-    return;
-  }
+    // --- GPS state ---
+    bool has_fix = gps_has_fix();
+    uint8_t sats = gps_sats();
+    float hdop = gps_hdop();
+    bool gps_valid = has_fix && sats >= GPS_MIN_SATS_VALID && hdop <= GPS_MAX_HDOP_VALID;
+    bool gps_stale = !gps_valid && gps.location.isValid(); // has some fix data but degraded
+    if (!gps.location.isValid()) gps_stale = false;
 
-  prefs.begin(NVS_NAMESPACE_CAL, false);
+    double lat = gps.location.isValid() ? gps.location.lat() : 0.0;
+    double lng = gps.location.isValid() ? gps.location.lng() : 0.0;
+    gps_odometer_update(gps_valid, lat, lng);
 
-  bootCounter = (uint16_t)prefs.getUInt("boot_cnt", 0) + 1;
-  prefs.putUInt("boot_cnt", bootCounter);
+    last_volts_display = volts_f;
+    last_raw_mv_display = raw_mv;
 
-  cumulativeWh   = prefs.getDouble("wh_tot", 0.0);
-  cumulativeAh   = prefs.getDouble("ah_tot", 0.0);
-  lastSavedWh    = cumulativeWh;
+    uint16_t volts_x100  = (uint16_t)lrintf(volts_f * 100.0f);
+    uint16_t vmin_x100   = (uint16_t)lrintf(vmin_f * 100.0f);
+    uint16_t vmax_x100   = (uint16_t)lrintf(vmax_f * 100.0f);
 
-  cal.voltMultiplier      = prefs.getFloat("v_mult", DEFAULT_VOLT_MULTIPLIER);
-  cal.currDividerRatio    = prefs.getFloat("i_div",  DEFAULT_CURR_DIVIDER);
-  cal.currZeroSensorV     = prefs.getFloat("i_zero", DEFAULT_CURR_ZERO_VOLTS);
-  cal.currZeroBaselineV   = prefs.getFloat("i_base", DEFAULT_CURR_ZERO_VOLTS);
-  cal.currMvPerAmp        = prefs.getFloat("i_sens", DEFAULT_CURR_SENSITIVITY);
-  cal.wheelCircumferenceM = prefs.getFloat("w_circ", DEFAULT_WHEEL_CIRC_M);
-  cal.pulsesPerRev        = prefs.getFloat("w_puls", DEFAULT_PULSES_PER_REV);
-  cal.allowSignedCurrent  = prefs.getBool("i_sign",  false);
-  cal.zeroCalibrated      = prefs.getBool("i_zcal",  false);
+    uint8_t pkt[JCAPEX_PACKET_SIZE];
+    build_packet(pkt, raw_mv, volts_x100, vmin_x100, vmax_x100,
+                 (uint16_t)count, adc_fault, clip, gps_valid, gps_stale, volts_f);
 
-  // Load voltage multi-point table
-  size_t vLen = prefs.getBytes("v_tab", &cal.voltTable, sizeof(cal.voltTable));
-  if (vLen != sizeof(cal.voltTable) || !jcapex_validate_cal_table(&cal.voltTable)) {
-    memset(&cal.voltTable, 0, sizeof(cal.voltTable));
-  }
-
-  // Load current multi-point table
-  size_t iLen = prefs.getBytes("i_tab", &cal.currTable, sizeof(cal.currTable));
-  if (iLen != sizeof(cal.currTable) || !jcapex_validate_cal_table(&cal.currTable)) {
-    memset(&cal.currTable, 0, sizeof(cal.currTable));
-  }
-
-  prefs.end();
-
-  Serial.printf("[NVS] Boot #%u | Reset: %s | Wh: %.1f | Ah: %.2f | Zero: %.4fV (%s) | Cal Table: %s\n",
-                bootCounter, getResetReasonString(resetReason), cumulativeWh, cumulativeAh,
-                cal.currZeroSensorV, cal.zeroCalibrated ? "Calibrated" : "Default",
-                cal.voltTable.point_count > 0 ? "ACTIVE" : "NONE");
-}
-
-void saveCalibrationToFlash() {
-  if (isSafeMode) {
-    Serial.println(F("[NVS WARN] Writes blocked while in Safe Mode."));
-    return;
-  }
-  prefs.begin(NVS_NAMESPACE_CAL, false);
-  prefs.putFloat("v_mult", cal.voltMultiplier);
-  prefs.putFloat("i_div",  cal.currDividerRatio);
-  prefs.putFloat("i_zero", cal.currZeroSensorV);
-  prefs.putFloat("i_base", cal.currZeroBaselineV);
-  prefs.putFloat("i_sens", cal.currMvPerAmp);
-  prefs.putFloat("w_circ", cal.wheelCircumferenceM);
-  prefs.putFloat("w_puls", cal.pulsesPerRev);
-  prefs.putBool("i_sign",  cal.allowSignedCurrent);
-  prefs.putBool("i_zcal",  cal.zeroCalibrated);
-
-  if (cal.voltTable.point_count >= 2) {
-    size_t crc_payload = offsetof(JCApexCalTable, crc16);
-    cal.voltTable.crc16 = jcapex_compute_crc16((const uint8_t*)&cal.voltTable, crc_payload);
-    prefs.putBytes("v_tab", &cal.voltTable, sizeof(cal.voltTable));
-  } else {
-    prefs.remove("v_tab");
-  }
-
-  if (cal.currTable.point_count >= 2) {
-    size_t crc_payload = offsetof(JCApexCalTable, crc16);
-    cal.currTable.crc16 = jcapex_compute_crc16((const uint8_t*)&cal.currTable, crc_payload);
-    prefs.putBytes("i_tab", &cal.currTable, sizeof(cal.currTable));
-  } else {
-    prefs.remove("i_tab");
-  }
-
-  prefs.end();
-}
-
-void persistEnergyToFlash(double wh, double ah) {
-  if (isSafeMode) return;
-  prefs.begin(NVS_NAMESPACE_CAL, false);
-  prefs.putDouble("wh_tot", wh);
-  prefs.putDouble("ah_tot", ah);
-  prefs.end();
-}
-
-// ============================================================================
-// 6. SENSORS & ACCURACY ENGINES
-// ============================================================================
-
-void zeroCurrentSensor(bool saveToNvs) {
-  Serial.println(F("[CAL] Sampling current sensor 0A baseline (motor MUST be OFF)..."));
-
-  float accumPinV = 0.0f;
-  for (int i = 0; i < 30; i++) {
-    accumPinV += (float)analogReadMilliVolts(PIN_CURRENT_ADC) / 1000.0f;
-    delay(5);
-  }
-  float avgPinV = accumPinV / 30.0f;
-  float candidateZeroV = avgPinV * cal.currDividerRatio;
-
-  // Sanity check: WCS1600 0A baseline must fall between 2.15V and 2.85V
-  if (candidateZeroV < CURR_ZERO_WINDOW_MIN_V || candidateZeroV > CURR_ZERO_WINDOW_MAX_V) {
-    Serial.printf("[CAL ERR] Refused ZERO: Raw sensor %.3fV deviates from plausible 0A baseline (%.2f-%.2fV)!\n",
-                  candidateZeroV, CURR_ZERO_WINDOW_MIN_V, CURR_ZERO_WINDOW_MAX_V);
-    Serial.println(F("[CAL ERR] Ensure motor load is 0A before zeroing. Saved baseline retained."));
-    zeroConfirmationActive = false;
-    return;
-  }
-
-  cal.currZeroSensorV   = candidateZeroV;
-  cal.currZeroBaselineV = candidateZeroV;
-  cal.zeroCalibrated    = true;
-  smoothedAmps          = 0.0f;
-  currentAmps           = 0.0f;
-
-  if (saveToNvs && !isSafeMode) {
-    saveCalibrationToFlash();
-  }
-
-  Serial.printf("[CAL OK] New Zero Baseline = %.4f V (GPIO 1 Pin = %.4f V) Saved.\n",
-                cal.currZeroSensorV, avgPinV);
-
-  zeroConfirmationActive = true;
-  zeroConfirmExpiresMs   = millis() + 2500UL;
-}
-
-/**
- * S8: Slow, bounded zero drift tracker.
- * Only adapts when the car is verified stationary (Hall speed = 0 for > 5s and load < 0.25A).
- * Capped to max +/- 60 mV drift from the calibrated zero baseline so a fault cannot walk the zero away.
- */
-void updateBoundedZeroDrift(float rawSensorV) {
-  static uint32_t stationaryStartMs = 0;
-  uint32_t nowMs = millis();
-
-  if (speedHallMph == 0.0f && fabsf(currentAmps) < 0.25f) {
-    if (stationaryStartMs == 0) {
-      stationaryStartMs = nowMs;
-    } else if (nowMs - stationaryStartMs >= 5000UL) {
-      // Stationary confirmed for 5 seconds: slow bounded adaptation
-      float driftFromBaselineMv = (rawSensorV - cal.currZeroBaselineV) * 1000.0f;
-      if (fabsf(driftFromBaselineMv) <= CURR_ZERO_MAX_DRIFT_MV) {
-        cal.currZeroSensorV = (0.995f * cal.currZeroSensorV) + (0.005f * rawSensorV);
-      }
+    // clear done flag BEFORE transmit
+    tx_irq_flag = false; tx_done = false;
+    tx_start_ms = millis();
+    tx_in_flight = true;
+    int16_t st = radio.startTransmit(pkt, sizeof(pkt));
+    if (st != RADIOLIB_ERR_NONE) {
+        tx_in_flight = false; tx_err++;
+        Serial.printf("[TX] startTransmit failed: %d\n", st);
+        radio_reinit();
+        return;
     }
-  } else {
-    stationaryStartMs = 0;
-  }
+
+    // console telemetry (compact, no heap String churn in hot path is N/A here
+    // since this runs once per second)
+    Serial.printf("TX seq=%u V=%.2f raw=%umV min=%.2f max=%.2f n=%u %s%s%s odo=%.1fm\n",
+                  (unsigned)(tx_seq - 1), volts_f, (unsigned)raw_mv,
+                  vmin_f, vmax_f, (unsigned)count,
+                  gps_valid ? "GPS " : (gps_stale ? "GPS?" : "--- "),
+                  clip ? "CLIP " : "", safe_mode ? "SAFE" : "");
 }
 
-/**
- * T2: Speed, distance, and Hall/GPS fusion engine.
- */
-void updateSpeedAndDistance() {
-  noInterrupts();
-  uint32_t lastPulseUs = isrLastPulseUs;
-  uint32_t intervalUs  = isrPulseIntervalUs;
-  uint32_t totalPulses = isrTotalPulses;
-  interrupts();
+// ---------------------------------------------------------------------------
+// OLED (<= 2 Hz, never blocks sampling/GPS meaningfully)
+// ---------------------------------------------------------------------------
 
-  uint32_t nowUs = micros();
-  uint32_t ageUs = (lastPulseUs > 0) ? (nowUs - lastPulseUs) : 99999999UL;
+static void oled_draw(void) {
+    display.clear();
+    display.setFont(ArialMT_Plain_10);
 
-  // 1. Raw Hall speed
-  float rawHallMph = 0.0f;
-  if (lastPulseUs > 0 && intervalUs > 0 && ageUs <= HALL_STOP_TIMEOUT_US) {
-    uint32_t effectiveUs = (ageUs > intervalUs) ? ageUs : intervalUs;
-    float revPerSec = (1000000.0f / (float)effectiveUs) / cal.pulsesPerRev;
-    float speedMps  = revPerSec * cal.wheelCircumferenceM;
-    rawHallMph      = speedMps * 2.236936f;
-  }
-  speedHallMph = rawHallMph;
-
-  // 2. Odometer calculation (Double precision)
-  cumulativeOdoMeters = (double)totalPulses * ((double)cal.wheelCircumferenceM / (double)cal.pulsesPerRev);
-
-  // 3. Glitch rejection & Alpha-Beta Speed Filter (T2)
-#if FEATURE_KALMAN_SPEED
-  if (rawHallMph > 0.0f) {
-    float dtS = (lastHallPulseTimestampUs > 0) ? (float)(nowUs - lastHallPulseTimestampUs) / 1000000.0f : 0.2f;
-    if (dtS > 0.01f && dtS < 1.0f) {
-      float dSpeed = rawHallMph - lastHallFilteredMph;
-      float accelMphS = dSpeed / dtS;
-
-      // Reject impossible accelerations (> 65 mph/s ~ 3g)
-      if (fabsf(accelMphS) > SPEED_MAX_ACCEL_MPH_PER_S) {
-        // Coast filter forward with bounded accel
-        rawHallMph = lastHallFilteredMph + copysignf(SPEED_MAX_ACCEL_MPH_PER_S * dtS, dSpeed);
-      }
+    // warning banner logic shared by both pages
+    bool warn_clip = false, warn_gps = false, warn_adc = false, warn_radio = false;
+    {
+        uint32_t c; bool cl; uint16_t mn, mx;
+        uint16_t rm = compute_window_stats(&c, &cl, &mn, &mx);
+        warn_clip = cl;
+        warn_adc = (adc_errors > 0 && c == 0);
+        warn_gps = !(gps_has_fix() && gps_sats() >= GPS_MIN_SATS_VALID);
+        warn_radio = !radio_ok;
+        (void)rm;
     }
-    // Alpha-beta filter update
-    lastHallFilteredMph = (0.75f * rawHallMph) + (0.25f * lastHallFilteredMph);
-    lastHallPulseTimestampUs = nowUs;
-  } else {
-    lastHallFilteredMph = 0.0f;
-  }
-#else
-  lastHallFilteredMph = rawHallMph;
-#endif
 
-  // 4. GPS Speed & Fusion
-  speedGpsMph = (gps.speed.isValid() && gps.location.age() <= 5000) ? (float)gps.speed.mph() : 0.0f;
-
-  if (speedGpsMph > 0.0f && lastHallFilteredMph > 0.0f) {
-    // Both available: blend with variance weighting
-    fusedSpeedMph = (0.65f * lastHallFilteredMph) + (0.35f * speedGpsMph);
-    speedSigmaMph = 0.25f;
-
-    // Detect wheel slip / lockup
-    if (fabsf(lastHallFilteredMph - speedGpsMph) > SPEED_SLIP_THRESHOLD_MPH && fusedSpeedMph > 8.0f) {
-      activeStatusFlags |= JCAPEX_FLAG_WHEEL_SLIP;
+    if (safe_mode) {
+        display.drawString(0, 0, "!!! SAFE MODE !!!");
     }
-  } else if (lastHallFilteredMph > 0.0f) {
-    fusedSpeedMph = lastHallFilteredMph;
-    speedSigmaMph = 0.40f;
-  } else {
-    fusedSpeedMph = speedGpsMph;
-    speedSigmaMph = 0.80f;
-  }
 
-  if (totalPulses > 0) {
-    activeStatusFlags |= JCAPEX_FLAG_HALL_VALID;
-  }
-}
+    if (oled_page == 0) {
+        // ---- PAGE 1: volts + GPS + TX ----
+        display.setFont(ArialMT_Plain_24);
+        char vb[16];
+        snprintf(vb, sizeof(vb), "%.1fV", last_volts_display);
+        display.drawString(0, 0, vb);
+        display.setFont(ArialMT_Plain_10);
+        char line[24];
+        snprintf(line, sizeof(line), "%s CAL=%s", cal_mode == CAL_MODE_TABLE ? "TBL" : "LEG",
+                 cal_table_loaded ? "ok" : "no");
+        display.drawString(0, 26, line);
 
-/**
- * T3: State-of-Charge (SoC) & Internal Resistance Estimator.
- */
-void updateBatteryEstimates() {
-#if FEATURE_SOC_ESTIMATOR
-  static float vRestEstimated = 52.8f;
+        if (gps_has_fix()) {
+            snprintf(line, sizeof(line), "GPS %d sats %.1fmph", (int)gps_sats(), gps_speed_mph());
+        } else {
+            snprintf(line, sizeof(line), "GPS WAIT");
+        }
+        display.drawString(0, 38, line);
 
-  // Track resting OCV during low-load intervals (< 0.6A)
-  if (fabsf(currentAmps) < 0.6f && batteryVolts > 40.0f) {
-    vRestEstimated = (0.95f * vRestEstimated) + (0.05f * batteryVolts);
-  }
-
-  // Estimate internal resistance under load (> 10A)
-  if (currentAmps > 10.0f && vRestEstimated > batteryVolts) {
-    float r_ohm = (vRestEstimated - batteryVolts) / currentAmps;
-    float r_mohm = r_ohm * 1000.0f;
-    if (r_mohm > 10.0f && r_mohm < 500.0f) {
-      // Valid battery Ri
-      // r_int_mohm = r_mohm;
-    }
-  }
-
-  // Coulomb-counted SoC
-  double consumedAh = cumulativeAh;
-  float socAh = 100.0f - (float)((consumedAh / BATTERY_NOMINAL_CAP_AH) * 100.0);
-  if (socAh < 0.0f) socAh = 0.0f;
-  if (socAh > 100.0f) socAh = 100.0f;
-
-  // Voltage-derived SoC (48V pack OCV table)
-  float socV = 0.0f;
-  if (!(activeStatusFlags & JCAPEX_FLAG_VOLT_CLIPPED)) {
-    if (vRestEstimated >= 54.0f) socV = 100.0f;
-    else if (vRestEstimated >= 52.8f) socV = 90.0f + 10.0f * ((vRestEstimated - 52.8f) / 1.2f);
-    else if (vRestEstimated >= 51.5f) socV = 50.0f + 40.0f * ((vRestEstimated - 51.5f) / 1.3f);
-    else if (vRestEstimated >= 48.0f) socV = 15.0f + 35.0f * ((vRestEstimated - 48.0f) / 3.5f);
-    else if (vRestEstimated >= 44.0f) socV = 0.0f + 15.0f * ((vRestEstimated - 44.0f) / 4.0f);
-    else socV = 0.0f;
-
-    // Divergence check: if Coulomb and Voltage SoC diverge by > 18%
-    if (fabsf(socAh - socV) > 18.0f && cumulativeWh > 50.0) {
-      activeStatusFlags |= JCAPEX_FLAG_SOC_DRIFT;
-    }
-  }
-#endif
-}
-
-/**
- * Harvests published ADC window from Core 0 sampling task.
- */
-void processTelemetryWindow() {
-  portENTER_CRITICAL(&adcMux);
-  windowPublished = windowCurrent;
-  memset(&windowCurrent, 0, sizeof(windowCurrent));
-  portEXIT_CRITICAL(&adcMux);
-
-  if (windowPublished.count == 0) return;
-
-  cumulativeEnergyWindows++;
-
-  // 1. Raw Mean Millivolts
-  float rawVMvMean = windowPublished.sum_v_mv / (float)windowPublished.count;
-  float rawIMvMean = windowPublished.sum_i_mv / (float)windowPublished.count;
-  rawBattPinVolts  = rawVMvMean / 1000.0f;
-  rawCurrPinVolts  = rawIMvMean / 1000.0f;
-
-  // 2. Battery Voltage (Piecewise Calibrated)
-  activeStatusFlags = 0;
-  if (rawBattPinVolts >= VOLT_SATURATION_PIN_VOLTS) {
-    activeStatusFlags |= JCAPEX_FLAG_VOLT_CLIPPED;
-  }
-
-  if (jcapex_validate_cal_table(&cal.voltTable)) {
-    batteryVolts = jcapex_interpolate_cal(&cal.voltTable, rawVMvMean, cal.voltMultiplier / 1000.0f);
-    activeStatusFlags |= JCAPEX_FLAG_CAL_ACTIVE;
-  } else {
-    batteryVolts = rawBattPinVolts * cal.voltMultiplier;
-  }
-  if (batteryVolts < VOLT_MIN_DEADBAND_VOLTS) batteryVolts = 0.0f;
-  if (batteryVolts > 0.0f && batteryVolts < VOLT_LOW_ALARM_THRESHOLD) {
-    activeStatusFlags |= JCAPEX_FLAG_LOW_VOLTAGE;
-  }
-
-  // 3. Tractive Current (Signed, Bounded Zero Drift)
-  float rawSensorV = rawCurrPinVolts * cal.currDividerRatio;
-  updateBoundedZeroDrift(rawSensorV);
-
-  float deltaV = rawSensorV - cal.currZeroSensorV;
-  float rawAmps = (deltaV * 1000.0f) / cal.currMvPerAmp;
-
-  if (rawAmps < 0.0f) {
-    activeStatusFlags |= JCAPEX_FLAG_REGEN_ACTIVE;
-  }
-
-  float measuredAmps = cal.allowSignedCurrent ? rawAmps : fabsf(rawAmps);
-  smoothedAmps = (CURR_EMA_ALPHA * measuredAmps) + ((1.0f - CURR_EMA_ALPHA) * smoothedAmps);
-  currentAmps  = (fabsf(smoothedAmps) < CURR_DEADBAND_AMPS) ? 0.0f : smoothedAmps;
-
-  if (fabsf(currentAmps) >= 100.0f || rawCurrPinVolts >= 3.10f) {
-    activeStatusFlags |= JCAPEX_FLAG_CURR_SATURATED;
-  }
-  if (cal.zeroCalibrated) {
-    activeStatusFlags |= JCAPEX_FLAG_ZERO_VALID;
-  }
-  if (isSafeMode) {
-    activeStatusFlags |= JCAPEX_FLAG_SAFE_MODE;
-  }
-
-  powerWatts = batteryVolts * currentAmps;
-
-  // 4. Update Speed & Kinematics
-  updateSpeedAndDistance();
-
-  // 5. Battery State-of-Charge & Health
-  updateBatteryEstimates();
-
-  // 6. Data Quality Score (0..100)
-  dataQualityScore = 100;
-  if (activeStatusFlags & JCAPEX_FLAG_VOLT_CLIPPED)   dataQualityScore -= 30;
-  if (activeStatusFlags & JCAPEX_FLAG_CURR_SATURATED) dataQualityScore -= 25;
-  if (!(activeStatusFlags & JCAPEX_FLAG_ZERO_VALID))  dataQualityScore -= 15;
-  if (!(activeStatusFlags & JCAPEX_FLAG_GPS_VALID))   dataQualityScore -= 10;
-  if (activeStatusFlags & JCAPEX_FLAG_WHEEL_SLIP)     dataQualityScore -= 10;
-  if (activeStatusFlags & JCAPEX_FLAG_SOC_DRIFT)      dataQualityScore -= 10;
-
-  // 7. Persist Cumulative Totals on Safe Cadence
-  uint32_t nowMs = millis();
-  if (nowMs - lastWhSaveMs >= WH_SAVE_CADENCE_MS || (cumulativeWh - lastSavedWh >= WH_SAVE_DELTA_THRESHOLD)) {
-    persistEnergyToFlash(cumulativeWh, cumulativeAh);
-    lastWhSaveMs = nowMs;
-    lastSavedWh  = cumulativeWh;
-  }
-}
-
-void serviceGPS() {
-  while (Serial1.available() > 0) {
-    gps.encode(Serial1.read());
-  }
-
-  if (gps.location.isValid() && gps.location.age() <= 5000) {
-    activeStatusFlags |= JCAPEX_FLAG_GPS_VALID;
-  }
-}
-
-// ============================================================================
-// 7. RADIO ENGINE (ASYNC TRANSMIT & DUAL-TIER PACKET SELECTION)
-// ============================================================================
-
-void initLoRaRadio() {
-  int state = -1;
-  for (int attempt = 1; attempt <= LORA_INIT_MAX_ATTEMPTS; attempt++) {
-    state = radio.begin(LORA_FREQUENCY_MHZ, LORA_BANDWIDTH_KHZ, LORA_SPREADING_FACTOR,
-                        LORA_CODING_RATE, LORA_SYNC_WORD, LORA_TX_POWER_DBM, LORA_PREAMBLE_LEN);
-    if (state == RADIOLIB_ERR_NONE) break;
-    Serial.printf("[LORA] Init attempt %d/%d failed (code %d). Retrying...\n", attempt, LORA_INIT_MAX_ATTEMPTS, state);
-    delay(200 * attempt);
-  }
-
-  if (state == RADIOLIB_ERR_NONE) {
-    radio.setCurrentLimit(LORA_CURRENT_LIMIT_MA);
-    radio.setDio1Action(onLoraTxDoneISR);
-    Serial.println(F("[LORA OK] SX1262 915MHz LoRa Transmitter Ready."));
-  } else {
-    Serial.printf("[LORA FATAL] SX1262 init failed permanently (code %d). Rebooting in 5s...\n", state);
-    showFatalErrorOLED("LORA INIT FAILED", state);
-    delay(5000);
-    ESP.restart();
-  }
-}
-
-void transmitTelemetryPacket() {
-  uint32_t nowMs = millis();
-
-  // 1. Reap previous transmission
-  if (loraTransmitting) {
-    if (loraTxDoneFlag) {
-      loraTxDoneFlag   = false;
-      loraTransmitting = false;
-      radio.finishTransmit();
-      txOkCount++;
-    } else if (nowMs - loraTxStartMs > LORA_TX_TIMEOUT_MS) {
-      txTimeoutCount++;
-      loraTransmitting = false;
-      loraTxDoneFlag   = false;
-      radio.standby();
-      Serial.println(F("[LORA WARN] Transmit timeout! Resetting radio to standby."));
+        snprintf(line, sizeof(line), "TX %lu ok %lu err", (unsigned long)tx_ok, (unsigned long)tx_err);
+        display.drawString(0, 50, line);
     } else {
-      return; // Radio busy
+        // ---- PAGE 2: diagnostics ----
+        uint32_t c; bool cl; uint16_t mn, mx;
+        uint16_t rm = compute_window_stats(&c, &cl, &mn, &mx);
+        display.setFont(ArialMT_Plain_10);
+        char line[24];
+        snprintf(line, sizeof(line), "raw %umV n=%u", (unsigned)rm, (unsigned)c);
+        display.drawString(0, 0, line);
+        snprintf(line, sizeof(line), "cal %s id=%u", cal_mode == CAL_MODE_TABLE ? "TBL" : "LEG", cal_id_active);
+        display.drawString(0, 12, line);
+        snprintf(line, sizeof(line), "hdop %.1f age %lums", gps_hdop(),
+                 (unsigned long)(gps.location.isValid() ? gps.location.age() : 0));
+        display.drawString(0, 24, line);
+        snprintf(line, sizeof(line), "txe %lu tmo %lu", (unsigned long)tx_err, (unsigned long)tx_timeout);
+        display.drawString(0, 36, line);
+        snprintf(line, sizeof(line), "boot %u rst %s", (unsigned)boot_count, reset_reason_str);
+        display.drawString(0, 47, line);
     }
-  }
 
-  // 2. Populate unified telemetry representation
-  JCApexTelemetry telem;
-  memset(&telem, 0, sizeof(telem));
-  telem.seq             = sequenceNumber;
-  telem.boot_count      = bootCounter;
-  telem.uptime_ms       = nowMs;
-  telem.t_start_us      = windowPublished.t_start_us;
-  telem.t_end_us        = windowPublished.t_end_us;
-  telem.gps_utc_time    = gps.time.isValid() ? (uint32_t)gps.time.value() : 0;
+    // warning banners (bottom line)
+    display.setFont(ArialMT_Plain_10);
+    char warn[40] = "";
+    if (warn_clip) strcat(warn, "CLIP ");
+    if (warn_gps)  strcat(warn, "GPS! ");
+    if (warn_adc)  strcat(warn, "ADC! ");
+    if (warn_radio) strcat(warn, "RADIO! ");
+    if (safe_mode) strcat(warn, "SAFE ");
+    if (warn[0]) display.drawString(0, 56, warn);
 
-  telem.raw_v_mv        = (windowPublished.count > 0) ? (windowPublished.sum_v_mv / (float)windowPublished.count) : (rawBattPinVolts * 1000.0f);
-  telem.raw_i_mv        = (windowPublished.count > 0) ? (windowPublished.sum_i_mv / (float)windowPublished.count) : (rawCurrPinVolts * 1000.0f);
-  telem.sample_count    = (uint16_t)windowPublished.count;
-  telem.cal_version     = cal.voltTable.version;
-  telem.sampling_cfg    = JCAPEX_SAMPLING_CFG_VERSION;
-  telem.zero_offset_mv  = (cal.currZeroSensorV / cal.currDividerRatio) * 1000.0f;
-
-  telem.lat             = (gps.location.isValid() && (activeStatusFlags & JCAPEX_FLAG_GPS_VALID)) ? gps.location.lat() : 0.0;
-  telem.lng             = (gps.location.isValid() && (activeStatusFlags & JCAPEX_FLAG_GPS_VALID)) ? gps.location.lng() : 0.0;
-  telem.gps_speed_mph   = speedGpsMph;
-  telem.hall_speed_mph  = speedHallMph;
-  telem.fused_speed_mph = fusedSpeedMph;
-  telem.speed_sigma_mph = speedSigmaMph;
-
-  telem.volts           = batteryVolts;
-  telem.v_min           = (windowPublished.count > 0) ? (windowPublished.min_v_mv / 1000.0f * cal.voltMultiplier) : batteryVolts;
-  telem.v_max           = (windowPublished.count > 0) ? (windowPublished.max_v_mv / 1000.0f * cal.voltMultiplier) : batteryVolts;
-  telem.amps            = currentAmps;
-  telem.i_peak          = (windowPublished.count > 0) ? (((windowPublished.peak_i_mv / 1000.0f * cal.currDividerRatio) - cal.currZeroSensorV) * 1000.0f / cal.currMvPerAmp) : currentAmps;
-  telem.i_rms           = (windowPublished.count > 0) ? (sqrtf(windowPublished.sum_sq_i / (float)windowPublished.count) * 1000.0f / cal.currMvPerAmp) : fabsf(currentAmps);
-  telem.watts           = powerWatts;
-
-  // Cumulative Totals (Never Deltas!)
-  telem.wh_total        = cumulativeWh;
-  telem.ah_total        = cumulativeAh;
-  telem.odo_pulses      = isrTotalPulses;
-  telem.odo_meters      = cumulativeOdoMeters;
-  telem.energy_windows  = cumulativeEnergyWindows;
-
-  telem.sats            = gps.satellites.isValid() ? (uint8_t)gps.satellites.value() : 0;
-  telem.hdop            = gps.hdop.isValid() ? (float)gps.hdop.hdop() : 99.0f;
-  telem.temp_c          = (int8_t)temperatureRead(); // ESP32 internal die temp (T5)
-  telem.quality_score   = dataQualityScore;
-  telem.status_flags    = activeStatusFlags;
-
-  // 3. Select Wire Tier (T1 Trace vs Compact)
-  size_t packedBytes = 0;
-#if FEATURE_TRACE_PACKET
-  packedBytes = jcapex_pack_trace(&telem, txWireBuffer, sizeof(txWireBuffer));
-#else
-  packedBytes = jcapex_pack_compact(&telem, txWireBuffer, sizeof(txWireBuffer));
-#endif
-
-  if (packedBytes == 0) {
-    Serial.println(F("[TX ERR] Protocol pack failure!"));
-    return;
-  }
-
-  // 4. Transmit without race condition
-  loraTxDoneFlag = false;
-  loraTxStartMs  = nowMs;
-
-  lastLoraState = radio.startTransmit(txWireBuffer, packedBytes);
-  if (lastLoraState == RADIOLIB_ERR_NONE) {
-    loraTransmitting = true;
-    sequenceNumber++;
-  } else {
-    txErrCount++;
-    activeStatusFlags |= JCAPEX_FLAG_SENSOR_FAULT;
-    Serial.printf("[TX ERR] startTransmit failed (code %d)\n", lastLoraState);
-  }
-}
-
-// ============================================================================
-// 8. OLED DISPLAY ENGINE (NON-BLOCKING 400kHz FAST-MODE)
-// ============================================================================
-
-void initOLED() {
-  pinMode(PIN_VEXT, OUTPUT);
-  digitalWrite(PIN_VEXT, LOW); // Enable 3.3V power to OLED
-  delay(50);
-
-  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
-  Wire.setClock(OLED_I2C_CLOCK);
-
-  if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    oledReady = true;
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.println(F("JC-APEX TRANSMITTER"));
-    display.setCursor(0, 14);
-    display.println(F("Firmware v3.1 Race"));
-    display.setCursor(0, 28);
-    display.println(F("High-Rate Core 0 Active"));
     display.display();
-  }
 }
 
-void showFatalErrorOLED(const char* title, int errorCode) {
-  if (!oledReady) return;
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println(F("!!! CRITICAL ERROR !!!"));
-  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
-  display.setCursor(0, 16);
-  display.println(title);
-  display.setCursor(0, 30);
-  display.printf("Error Code: %d\n", errorCode);
-  display.setCursor(0, 44);
-  display.println(F("Auto Reboot in 5s..."));
-  display.display();
+// ---------------------------------------------------------------------------
+// SERIAL COMMANDS (non-blocking line reader)
+// ---------------------------------------------------------------------------
+
+static void cmd_print_status(void) {
+    Serial.println("===== JC-APEX TX STATUS =====");
+    Serial.printf("uptime_ms=%lu boot=%u reset=%s safe_mode=%d\n",
+                  (unsigned long)millis(), boot_count, reset_reason_str, safe_mode);
+    Serial.printf("radio_ok=%d tx_ok=%lu tx_err=%lu tx_timeout=%lu\n",
+                  radio_ok, (unsigned long)tx_ok, (unsigned long)tx_err,
+                  (unsigned long)tx_timeout);
+    Serial.printf("gps_proto=%c fix=%d sats=%d hdop=%.1f age=%lums speed=%.1f\n",
+                  gps_proto ? gps_proto : '?', gps_has_fix(), (int)gps_sats(), gps_hdop(),
+                  (unsigned long)(gps.location.isValid() ? gps.location.age() : 0),
+                  gps_speed_mph());
+    Serial.printf("odo_m=%.1f nmea_bytes=%lu nmea_sent=%lu\n", odo_meters,
+                  (unsigned long)nmea_rx_bytes, (unsigned long)nmea_sentences);
+    Serial.printf("adc_total=%lu adc_err=%lu head=%lu\n",
+                  (unsigned long)adc_total, (unsigned long)adc_errors,
+                  (unsigned long)adc_head);
+    Serial.printf("cal_mode=%s table_loaded=%d cal_id=%u points=%u\n",
+                  cal_mode == CAL_MODE_TABLE ? "TABLE" : "LEGACY",
+                  cal_table_loaded, cal_id_active, cal_table.count);
+    Serial.printf("packet=%d bytes airtime~%.0fms @%dms interval\n",
+                  JCAPEX_PACKET_SIZE,
+                  jcapex_airtime_ms(LORA_BANDWIDTH_KHZ, LORA_SPREADING_FACTOR,
+                                    LORA_CODING_RATE, LORA_PREAMBLE_LEN,
+                                    JCAPEX_PACKET_SIZE),
+                  TX_INTERVAL_MS);
+    Serial.println("================================");
 }
 
-void renderOLED() {
-  if (!oledReady) return;
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+static void cmd_calv(float true_volts) {
+    if (safe_mode) { Serial.println("[CAL] disabled in SAFE MODE"); return; }
+    if (true_volts < VOLT_MIN_REASONABLE || true_volts > VOLT_MAX_REASONABLE) {
+        Serial.printf("[CAL] rejected: %.2fV outside %.0f..%.0fV\n",
+                      true_volts, VOLT_MIN_REASONABLE, VOLT_MAX_REASONABLE);
+        return;
+    }
+    uint32_t c; bool cl; uint16_t mn, mx;
+    uint16_t raw_mv = compute_window_stats(&c, &cl, &mn, &mx);
+    if (c < 8) { Serial.println("[CAL] not enough samples"); return; }
 
-  uint32_t nowMs = millis();
+    // take a short fresh average for the point (more stable than window mean)
+    double sum = 0; uint32_t n = 0;
+    uint32_t head = adc_head;
+    for (uint32_t i = 0; i < 100 && n < 50; i++) {
+        int32_t v = adc_ring[(head + ADC_RING_SIZE - 1 - i) % ADC_RING_SIZE];
+        if (v >= 0) { sum += v; n++; }
+    }
+    if (n == 0) { Serial.println("[CAL] ADC read failed"); return; }
+    uint16_t pt_raw = (uint16_t)(sum / n);
 
-  // Zero confirmation modal banner
-  if (zeroConfirmationActive && nowMs < zeroConfirmExpiresMs) {
-    display.setTextSize(1);
-    display.setCursor(0, 10);
-    display.println(F("===================="));
-    display.println(F(" CURRENT ZEROED OK "));
-    display.printf(" Baseline: %.4f V\n", cal.currZeroSensorV);
-    display.println(F(" Saved to NVS Flash "));
-    display.println(F("===================="));
-    display.display();
-    return;
-  } else {
-    zeroConfirmationActive = false;
-  }
+    // residual vs legacy prediction at this raw value
+    float pack_pred = jcapex_raw_to_pack_v(pt_raw);
+    float legacy_pred = jcapex_legacy_calibrate(pack_pred);
+    float residual = true_volts - legacy_pred;
+    Serial.printf("[CAL] point raw=%umV true=%.2fV legacy_pred=%.2fV residual=%+.3fV\n",
+                  pt_raw, true_volts, legacy_pred, residual);
 
-  // Safe Mode Warning Header
-  if (isSafeMode) {
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.println(F("*** SAFE MODE ***"));
-    display.setCursor(0, 12);
-    display.printf("Reboots: %u | Default Cal", rapidResetCount);
-    display.setCursor(0, 24);
-    display.printf("%5.1fV | %5.2fA | %.0fW", batteryVolts, currentAmps, powerWatts);
-    display.setCursor(0, 36);
-    display.printf("Spd:%.1f | Wh:%.1f", fusedSpeedMph, cumulativeWh);
-    display.setCursor(0, 48);
-    display.println(F("Send 'SAFE_RESET' CLI"));
-    display.display();
-    return;
-  }
+    // insert sorted by raw_mv, replacing a point within 30 mV
+    uint8_t pos = cal_table.count;
+    for (uint8_t i = 0; i < cal_table.count; i++) {
+        if (abs((int)cal_table.points[i].raw_mv - (int)pt_raw) < 30) {
+            cal_table.points[i].raw_mv = pt_raw;
+            cal_table.points[i].true_v_x100 = (uint16_t)lrintf(true_volts * 100.0f);
+            cal_table.count = cal_table.count; // unchanged
+            cal_save();
+            Serial.printf("[CAL] updated point %u -> saved\n", i);
+            return;
+        }
+        if (cal_table.points[i].raw_mv > pt_raw && pos == cal_table.count) pos = i;
+    }
+    if (cal_table.count >= JCAPEX_MAX_CAL_POINTS) {
+        Serial.println("[CAL] table full (8 points); use CAL_DEL first");
+        return;
+    }
+    for (uint8_t i = cal_table.count; i > pos; i--) cal_table.points[i] = cal_table.points[i-1];
+    cal_table.points[pos].raw_mv = pt_raw;
+    cal_table.points[pos].true_v_x100 = (uint16_t)lrintf(true_volts * 100.0f);
+    cal_table.count++;
+    cal_table.table_version = JCAPEX_CAL_TABLE_VERSION;
+    cal_table.sampling_cfg_ver = JCAPEX_CAL_SAMPLING_CFG_VER;
+    cal_table.cal_id = 1;
+    jcapex_cal_seal(&cal_table);
+    cal_table_loaded = jcapex_cal_valid(&cal_table);
+    cal_id_active = cal_table.cal_id;
+    cal_save();
+    // print residuals of all points vs legacy
+    Serial.println("[CAL] table now:");
+    for (uint8_t i = 0; i < cal_table.count; i++) {
+        float pv = jcapex_raw_to_pack_v(cal_table.points[i].raw_mv);
+        float lp = jcapex_legacy_calibrate(pv);
+        float tv = cal_table.points[i].true_v_x100 / 100.0f;
+        Serial.printf("  #%u raw=%umV true=%.2f legacy=%.2f resid=%+.3f\n",
+                      i, cal_table.points[i].raw_mv, tv, lp, tv - lp);
+    }
+}
 
-  if (oledCurrentPage == 0) {
-    // ------------------------------------------------------------------------
-    // PAGE 1: DRIVER & PIT DASHBOARD
-    // ------------------------------------------------------------------------
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.printf("TX #%u | SAT:%u", sequenceNumber, gps.satellites.isValid() ? gps.satellites.value() : 0);
+static void cmd_cal_del(int n) {
+    if (safe_mode) { Serial.println("[CAL] disabled in SAFE MODE"); return; }
+    if (n < 0 || n >= cal_table.count) { Serial.println("[CAL] bad index"); return; }
+    for (uint8_t i = n; i + 1 < cal_table.count; i++) cal_table.points[i] = cal_table.points[i+1];
+    cal_table.count--;
+    cal_save();
+    Serial.printf("[CAL] deleted point %d, %u remain\n", n, cal_table.count);
+}
 
-    display.setCursor(84, 0);
-    if (activeStatusFlags & JCAPEX_FLAG_VOLT_CLIPPED) {
-      display.print(F("[CLIP]"));
-    } else if (activeStatusFlags & JCAPEX_FLAG_LOW_VOLTAGE) {
-      display.print(F("[LOW!]"));
-    } else if (activeStatusFlags & JCAPEX_FLAG_WHEEL_SLIP) {
-      display.print(F("[SLIP]"));
-    } else if (activeStatusFlags & JCAPEX_FLAG_GPS_VALID) {
-      display.print(F("[LOCK]"));
+static void handle_command(char* line) {
+    // trim
+    while (*line == ' ' || *line == '\t') line++;
+    char* end = line + strlen(line);
+    while (end > line && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ')) *--end = 0;
+    if (!*line) return;
+
+    if (!strcasecmp(line, "STATUS")) { cmd_print_status(); return; }
+    if (!strcasecmp(line, "DIAG")) {
+        // A/B: legacy vs table vs raw, side by side
+        uint32_t c; bool cl; uint16_t mn, mx;
+        uint16_t raw = compute_window_stats(&c, &cl, &mn, &mx);
+        bool ut; float tv = -1;
+        if (cal_table_loaded) tv = jcapex_cal_lookup(&cal_table, raw);
+        float pack = jcapex_raw_to_pack_v(raw);
+        float leg = jcapex_legacy_calibrate(pack);
+        Serial.printf("DIAG raw=%umV pack_raw=%.3fV legacy=%.3fV table=%s%.3fV clip=%d cal_mode=%s\n",
+                      raw, pack, leg, tv >= 0 ? "" : "n/a ", tv >= 0 ? tv : 0.0f,
+                      cl, cal_mode == CAL_MODE_TABLE ? "TABLE" : "LEGACY");
+        return;
+    }
+    if (!strcasecmp(line, "REBOOT")) { Serial.println("[CMD] rebooting"); delay(50); ESP.restart(); }
+    if (!strcasecmp(line, "CAL_LEGACY")) {
+        cal_mode = CAL_MODE_LEGACY; prefs.putUChar(NVS_KEY_CAL_MODE, cal_mode);
+        Serial.println("[CAL] mode=LEGACY (baseline formula)"); return;
+    }
+    if (!strcasecmp(line, "CAL_TABLE")) {
+        if (!cal_table_loaded) { Serial.println("[CAL] no valid table; run CALV points first"); return; }
+        cal_mode = CAL_MODE_TABLE; prefs.putUChar(NVS_KEY_CAL_MODE, cal_mode);
+        Serial.println("[CAL] mode=TABLE (piecewise calibration)"); return;
+    }
+    if (!strcasecmp(line, "CAL_CLEAR")) {
+        if (safe_mode) { Serial.println("[CAL] disabled in SAFE MODE"); return; }
+        memset(&cal_table, 0, sizeof(cal_table)); cal_table_loaded = false;
+        cal_mode = CAL_MODE_LEGACY;
+        prefs.remove(NVS_KEY_CAL_TABLE); prefs.putUChar(NVS_KEY_CAL_MODE, cal_mode);
+        Serial.println("[CAL] table cleared, mode=LEGACY"); return;
+    }
+    if (!strncasecmp(line, "CALV ", 5)) {
+        float v = strtof(line + 5, NULL);
+        if (v > 0) cmd_calv(v); else Serial.println("[CAL] usage: CALV <true_volts>");
+        return;
+    }
+    if (!strncasecmp(line, "CAL_DEL ", 8)) {
+        cmd_cal_del(atoi(line + 8)); return;
+    }
+    if (!strncasecmp(line, "CAL_LIST", 8)) {
+        Serial.printf("[CAL] mode=%s loaded=%d count=%u\n",
+                      cal_mode == CAL_MODE_TABLE ? "TABLE" : "LEGACY",
+                      cal_table_loaded, cal_table.count);
+        for (uint8_t i = 0; i < cal_table.count; i++) {
+            Serial.printf("  #%u raw=%umV true=%.2fV\n", i,
+                          cal_table.points[i].raw_mv,
+                          cal_table.points[i].true_v_x100 / 100.0f);
+        }
+        return;
+    }
+    Serial.printf("[CMD] unknown: %s\n", line);
+}
+
+static void serial_rx_service(void) {
+    while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n' || c == '\r') {
+            if (cmd_len > 0) {
+                cmd_buf[cmd_len] = 0;
+                handle_command(cmd_buf);
+                cmd_len = 0;
+            }
+        } else if (cmd_len < sizeof(cmd_buf) - 1) {
+            cmd_buf[cmd_len++] = c;
+        } else {
+            cmd_len = 0; // overflow: drop line
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BOOT COUNTER / SAFE MODE
+// ---------------------------------------------------------------------------
+
+static void boot_counter_update(void) {
+    // Decaying counter of abnormal (non-poweron) resets. Power-on or deep
+    // sleep resets decay it; WDT/panic/sw resets increment it. Crossing
+    // SAFE_MODE_MAX_RESETS boots into SAFE MODE.
+    uint8_t abnormal = prefs.getUChar("abnormal_resets", 0);
+    if (reset_reason == ESP_RST_POWERON || reset_reason == ESP_RST_DEEPSLEEP) {
+        abnormal = 0;
     } else {
-      display.print(F("[WAIT]"));
+        if (abnormal < 250) abnormal++;
     }
-    display.drawLine(0, 9, 127, 9, SSD1306_WHITE);
-
-    // Row 1: Pack Volts & Amps
-    display.setCursor(0, 12);
-    display.printf("%5.1fV | %5.2fA", batteryVolts, currentAmps);
-
-    // Row 2: Large Power Readout
-    display.setCursor(0, 23);
-    display.setTextSize(2);
-    if (powerWatts >= 1000.0f) {
-      display.printf("%.2f kW", powerWatts / 1000.0f);
-    } else {
-      display.printf("%.0f W", powerWatts);
+    prefs.putUChar("abnormal_resets", abnormal);
+    if (abnormal >= SAFE_MODE_MAX_RESETS) {
+        safe_mode = true;
+        cal_mode = CAL_MODE_LEGACY;
+        Serial.printf("[SAFE] %d abnormal resets -> SAFE MODE (legacy cal, NVS writes off)\n", abnormal);
     }
 
-    // Row 3: Fused Speed & Cumulative Wh / Ah
-    display.setTextSize(1);
-    display.setCursor(0, 43);
-    display.printf("%.1fmph|%.0fWh|%.1fAh", fusedSpeedMph, cumulativeWh, cumulativeAh);
-
-    // Row 4: Status Footer
-    display.setCursor(0, 55);
-    display.printf("Q:%u%% TX:%u %s", dataQualityScore, txOkCount,
-                   (lastLoraState == RADIOLIB_ERR_NONE) ? (cal.voltTable.point_count > 0 ? "CAL" : "OK") : "ERR");
-
-  } else {
-    // ------------------------------------------------------------------------
-    // PAGE 2: HARDWARE & SENSOR DIAGNOSTICS
-    // ------------------------------------------------------------------------
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.printf("DIAG | Boot#%u | %dC", bootCounter, (int)temperatureRead());
-    display.drawLine(0, 9, 127, 9, SSD1306_WHITE);
-
-    display.setCursor(0, 12);
-    display.printf("P19(Bat): %.3fV (%s)", rawBattPinVolts,
-                   (rawBattPinVolts >= VOLT_SATURATION_PIN_VOLTS) ? "SAT!" : "OK");
-
-    display.setCursor(0, 22);
-    display.printf("P1 (Cur): %.3fV", rawCurrPinVolts);
-
-    display.setCursor(0, 32);
-    display.printf("0A Base : %.4f V", cal.currZeroSensorV);
-
-    display.setCursor(0, 42);
-    display.printf("Odo: %.1f m (%lu)", cumulativeOdoMeters, isrTotalPulses);
-
-    display.setCursor(0, 54);
-    display.printf("ADC: 500Hz | T-O: %u", txTimeoutCount);
-  }
-
-  display.display();
+    boot_count = prefs.getUShort(NVS_KEY_BOOT_COUNT, 0);
+    boot_count++;
+    if (boot_count == 0) boot_count = 1; // wrap guard
+    prefs.putUShort(NVS_KEY_BOOT_COUNT, boot_count);
 }
 
-// ============================================================================
-// 9. BUTTON SERVICE
-// ============================================================================
-
-void serviceUserButton() {
-  bool isDown = (digitalRead(PIN_USR_BUTTON) == LOW);
-  uint32_t nowMs = millis();
-
-  if (isDown && !btnWasDown) {
-    btnWasDown = true;
-    btnPressStartMs = nowMs;
-  } else if (!isDown && btnWasDown) {
-    btnWasDown = false;
-    uint32_t durationMs = nowMs - btnPressStartMs;
-
-    if (durationMs >= 3000UL) {
-      Serial.println(F("[BTN] Long press -> Triggering zeroCurrentSensor(true)..."));
-      zeroCurrentSensor(true);
-    } else if (durationMs >= 50UL) {
-      oledCurrentPage = (oledCurrentPage + 1) % 2;
-    }
-  }
-}
-
-// ============================================================================
-// 10. NON-BLOCKING SERIAL CLI & A/B DIAG MODE (P4, T1, T5)
-// ============================================================================
-
-void printAbDiagComparison() {
-  // Legacy trimmed-mean calculation (Mode A)
-  float rawVMv = (windowPublished.count > 0) ? (windowPublished.sum_v_mv / (float)windowPublished.count) : (rawBattPinVolts * 1000.0f);
-  float rawIMv = (windowPublished.count > 0) ? (windowPublished.sum_i_mv / (float)windowPublished.count) : (rawCurrPinVolts * 1000.0f);
-
-  float vOld = (rawVMv / 1000.0f) * cal.voltMultiplier;
-  float iOld = fabsf((rawIMv / 1000.0f * cal.currDividerRatio) - cal.currZeroSensorV) * 1000.0f / cal.currMvPerAmp;
-
-  // New Algorithm (Mode B)
-  float vNew = batteryVolts;
-  float iNew = currentAmps;
-
-  float vNoiseMv = (windowPublished.max_v_mv - windowPublished.min_v_mv);
-  float iRms = (windowPublished.count > 0) ? (sqrtf(windowPublished.sum_sq_i / (float)windowPublished.count) * 1000.0f / cal.currMvPerAmp) : 0.0f;
-
-  Serial.println(F("\n===================== A/B DIAGNOSTIC AUDIT ====================="));
-  Serial.printf("  VOLTAGE : Old=%.2f V | New=%.2f V | Delta=%+.2f V | P19=%.4f V\n",
-                vOld, vNew, vNew - vOld, rawBattPinVolts);
-  Serial.printf("  CURRENT : Old=%.2f A | New=%.2f A | Delta=%+.2f A | P1=%.4f V\n",
-                iOld, iNew, iNew - iOld, rawCurrPinVolts);
-  Serial.printf("  NOISE   : V_span=%.1f mV | I_RMS=%.2f A | Core0 Samples=%u\n",
-                vNoiseMv, iRms, windowPublished.count);
-  Serial.printf("  TABLES  : V_Cal=%s (%u pts) | I_Cal=%s (%u pts) | ZeroBase=%.4f V\n",
-                cal.voltTable.point_count >= 2 ? "ACTIVE" : "LINEAR", cal.voltTable.point_count,
-                cal.currTable.point_count >= 2 ? "ACTIVE" : "LINEAR", cal.currTable.point_count,
-                cal.currZeroSensorV);
-  Serial.println(F("================================================================\n"));
-}
-
-void printCalibrationStatus() {
-  Serial.println(F("\n================= JC-APEX TRANSMITTER STATUS ================="));
-  Serial.printf("  Firmware Version      : v3.1-race\n");
-  Serial.printf("  Safe Mode Status      : %s (Reboots: %u)\n", isSafeMode ? "ACTIVE" : "OFF", rapidResetCount);
-  Serial.printf("  Boot Counter          : %u | Reset Reason: %s\n", bootCounter, getResetReasonString(resetReason));
-  Serial.printf("  Uptime                : %lu ms | Die Temp: %d C\n", millis(), (int)temperatureRead());
-  Serial.println(F("----------------------- ELECTRICAL ---------------------------"));
-  Serial.printf("  Battery Pin (GPIO 19) : %.4f V (Saturation Limit: %.2f V)\n", rawBattPinVolts, VOLT_SATURATION_PIN_VOLTS);
-  Serial.printf("  Voltage Multiplier    : %.4f | Headroom Limit: %.2f V\n", cal.voltMultiplier, VOLT_SATURATION_PIN_VOLTS * cal.voltMultiplier);
-  Serial.printf("  Calculated Pack Volts : %.2f V (%s)\n", batteryVolts, cal.voltTable.point_count >= 2 ? "Multi-Point CAL" : "Linear");
-  Serial.printf("  Current Pin (GPIO 1)  : %.4f V (Sensor Vout: %.4f V)\n", rawCurrPinVolts, rawCurrPinVolts * cal.currDividerRatio);
-  Serial.printf("  0A Baseline / Drift   : %.4f V (Base: %.4f V) | Sensitivity: %.2f mV/A\n",
-                cal.currZeroSensorV, cal.currZeroBaselineV, cal.currMvPerAmp);
-  Serial.printf("  Measured Current      : %.2f A (Signed Mode: %s)\n", currentAmps, cal.allowSignedCurrent ? "YES" : "NO");
-  Serial.printf("  Power / Cumulative    : %.1f W | %.2f Wh | %.3f Ah\n", powerWatts, cumulativeWh, cumulativeAh);
-  Serial.println(F("----------------------- KINEMATICS ---------------------------"));
-  Serial.printf("  Wheel Circumference   : %.3f meters | Pulses/Rev: %.0f\n", cal.wheelCircumferenceM, cal.pulsesPerRev);
-  Serial.printf("  Speed (Hall/GPS/Fused): %.1f / %.1f / %.1f mph | Sigma: %.2f mph\n",
-                speedHallMph, speedGpsMph, fusedSpeedMph, speedSigmaMph);
-  Serial.printf("  Odometer Pulses/Dist  : %lu pulses | %.1f meters\n", isrTotalPulses, cumulativeOdoMeters);
-  Serial.println(F("----------------------- MULTI-POINT CALIBRATION ---------------"));
-  Serial.printf("  Voltage Table Points  : %u / 8\n", cal.voltTable.point_count);
-  for (uint8_t i = 0; i < cal.voltTable.point_count; i++) {
-    Serial.printf("    [%u] Raw: %6.1f mV -> True: %5.2f V\n", i, cal.voltTable.points[i].raw_mv, cal.voltTable.points[i].true_val);
-  }
-  Serial.printf("  Current Table Points  : %u / 8\n", cal.currTable.point_count);
-  for (uint8_t i = 0; i < cal.currTable.point_count; i++) {
-    Serial.printf("    [%u] Raw: %6.1f mV -> True: %5.2f A\n", i, cal.currTable.points[i].raw_mv, cal.currTable.points[i].true_val);
-  }
-  Serial.println(F("==============================================================\n"));
-}
-
-void executeCommand(char* cmd) {
-  while (*cmd == ' ' || *cmd == '\t') cmd++;
-  int len = strlen(cmd);
-  while (len > 0 && (cmd[len - 1] == ' ' || cmd[len - 1] == '\r' || cmd[len - 1] == '\n')) {
-    cmd[--len] = '\0';
-  }
-  if (len == 0) return;
-
-  char upperCmd[32];
-  size_t i = 0;
-  while (cmd[i] != '\0' && cmd[i] != ' ' && cmd[i] != '=' && i < sizeof(upperCmd) - 1) {
-    upperCmd[i] = (char)toupper((unsigned char)cmd[i]);
-    i++;
-  }
-  upperCmd[i] = '\0';
-
-  if (strcmp(upperCmd, "DIAG") == 0 || strcmp(upperCmd, "AB_MODE") == 0) {
-    printAbDiagComparison();
-  } else if (strcmp(upperCmd, "STATUS") == 0) {
-    printCalibrationStatus();
-  } else if (strcmp(upperCmd, "V") == 0 && cmd[i] == '=') {
-    float trueVolts = strtof(&cmd[i + 1], nullptr);
-    float pinV = rawBattPinVolts;
-    if (trueVolts > 1.0f && pinV > 0.05f) {
-      cal.voltMultiplier = trueVolts / pinV;
-      saveCalibrationToFlash();
-      Serial.printf("[CAL SAVED] V_mult=%.4f (True=%.2fV, Pin=%.4fV)\n", cal.voltMultiplier, trueVolts, pinV);
-    }
-  } else if (strcmp(upperCmd, "I") == 0 && cmd[i] == '=') {
-    float trueAmps = strtof(&cmd[i + 1], nullptr);
-    float sensorV = rawCurrPinVolts * cal.currDividerRatio;
-    float deltaMv = fabsf(sensorV - cal.currZeroSensorV) * 1000.0f;
-    if (trueAmps > 0.5f && deltaMv > 5.0f) {
-      cal.currMvPerAmp = deltaMv / trueAmps;
-      saveCalibrationToFlash();
-      Serial.printf("[CAL SAVED] Sensitivity=%.3f mV/A (True=%.2fA, Delta=%.1f mV)\n", cal.currMvPerAmp, trueAmps, deltaMv);
-    }
-  } else if (strcmp(upperCmd, "CALV") == 0) {
-    float trueV = strtof(&cmd[i], nullptr);
-    if (trueV > 5.0f && trueV < 70.0f && cal.voltTable.point_count < JCAPEX_MAX_CAL_POINTS) {
-      float rawMv = rawBattPinVolts * 1000.0f;
-      uint8_t idx = cal.voltTable.point_count++;
-      cal.voltTable.points[idx] = { rawMv, trueV };
-      cal.voltTable.version = 1;
-      cal.voltTable.sampling_cfg_ver = JCAPEX_SAMPLING_CFG_VERSION;
-      saveCalibrationToFlash();
-      Serial.printf("[CALV ADDED] Point #%u: Raw=%.1f mV -> True=%.2f V\n", idx, rawMv, trueV);
-    }
-  } else if (strcmp(upperCmd, "CALI") == 0) {
-    float trueA = strtof(&cmd[i], nullptr);
-    if (fabsf(trueA) <= 100.0f && cal.currTable.point_count < JCAPEX_MAX_CAL_POINTS) {
-      float rawMv = rawCurrPinVolts * 1000.0f;
-      uint8_t idx = cal.currTable.point_count++;
-      cal.currTable.points[idx] = { rawMv, trueA };
-      cal.currTable.version = 1;
-      cal.currTable.sampling_cfg_ver = JCAPEX_SAMPLING_CFG_VERSION;
-      saveCalibrationToFlash();
-      Serial.printf("[CALI ADDED] Point #%u: Raw=%.1f mV -> True=%.2f A\n", idx, rawMv, trueA);
-    }
-  } else if (strcmp(upperCmd, "CAL_CLEAR") == 0) {
-    memset(&cal.voltTable, 0, sizeof(cal.voltTable));
-    memset(&cal.currTable, 0, sizeof(cal.currTable));
-    saveCalibrationToFlash();
-    Serial.println(F("[CAL] All multi-point tables cleared. Linear fallback active."));
-  } else if (strcmp(upperCmd, "CAL_LOG") == 0) {
-    calLogModeActive = !calLogModeActive;
-    Serial.printf("[CAL_LOG] Logging mode: %s\n", calLogModeActive ? "ENABLED (Dumping raw mV every 2s)" : "DISABLED");
-  } else if (strcmp(upperCmd, "ZERO") == 0) {
-    zeroCurrentSensor(true);
-  } else if (strcmp(upperCmd, "RESET_WH") == 0) {
-    cumulativeWh = 0.0;
-    cumulativeAh = 0.0;
-    lastSavedWh  = 0.0;
-    persistEnergyToFlash(0.0, 0.0);
-    Serial.println(F("[ENERGY RESET] Cumulative Wh and Ah reset to 0.0 in NVS."));
-  } else if (strcmp(upperCmd, "SAFE_RESET") == 0) {
-    clearSafeMode();
-  } else if (strcmp(upperCmd, "REBOOT") == 0) {
-    Serial.println(F("[SYS] Rebooting MCU on command..."));
-    delay(200);
-    ESP.restart();
-  } else {
-    Serial.printf("[CLI] Command: '%s'. Valid: DIAG, STATUS, V=, I=, CALV, CALI, CAL_CLEAR, CAL_LOG, ZERO, RESET_WH, SAFE_RESET, REBOOT\n", cmd);
-  }
-}
-
-void serviceSerialCLI() {
-  while (Serial.available() > 0) {
-    char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (serialLinePos > 0) {
-        serialLineBuffer[serialLinePos] = '\0';
-        executeCommand(serialLineBuffer);
-        serialLinePos = 0;
-      }
-    } else if (serialLinePos < sizeof(serialLineBuffer) - 1) {
-      serialLineBuffer[serialLinePos++] = c;
-    }
-  }
-}
-
-// ============================================================================
-// 11. SETUP & MAIN EXECUTION
-// ============================================================================
+// ---------------------------------------------------------------------------
+// SETUP / LOOP
+// ---------------------------------------------------------------------------
 
 void setup() {
-  Serial.begin(115200);
-  delay(300);
+    heltec_setup(); // Serial 115200 + OLED init
 
-  resetReason = esp_reset_reason();
+    reset_reason = esp_reset_reason();
+    reset_reason_str = reset_reason_name(reset_reason);
 
-  Serial.println(F("\n========================================================"));
-  Serial.println(F("   JC-APEX ELECTRATHON TELEMETRY TRANSMITTER (v3.1)     "));
-  Serial.println(F("   HARDWARE FROZEN | HIGH-RATE SAMPLING & TRACEABILITY   "));
-  Serial.println(F("========================================================"));
+    Serial.println();
+    Serial.println("==============================================");
+    Serial.println(" JC-APEX TX v3.0 (frozen hardware)");
+    Serial.printf(" reset=%s\n", reset_reason_str);
 
-  // P3: Safe Mode Boot Guard
-  checkSafeModeBootGuard();
+    // --- NVS: boot counter + safe mode + calibration ---
+    prefs.begin(NVS_NAMESPACE, false);
+    boot_counter_update();
+    cal_load();
 
-  // Isolate Heltec V3 onboard battery sense FET from GPIO 1 (Hold GPIO 37 HIGH)
-  pinMode(PIN_HELTEC_ADC_CTRL, OUTPUT);
-  digitalWrite(PIN_HELTEC_ADC_CTRL, HIGH);
+    // --- GPS UART1: enlarge RX buffer BEFORE begin (115200 baud) ---
+    GPSSerial.setRxBufferSize(GPS_RX_BUFFER_SIZE);
+    GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
 
-  // User PRG Button (GPIO 0)
-  pinMode(PIN_USR_BUTTON, INPUT_PULLUP);
+    // --- ADC: 12-bit, 11 dB attenuation on GPIO19 ---
+    analogReadResolution(12);
+    analogSetPinAttenuation(PIN_VOLTAGE_ADC, ADC_ATTEN);
 
-  // Configure ESP32-S3 SAR ADC: 12-bit resolution, 11 dB attenuation (~3.1V full scale)
-  analogReadResolution(12);
-  analogSetPinAttenuation(PIN_CURRENT_ADC, ADC_11db);
-  analogSetPinAttenuation(PIN_VOLTAGE_ADC, ADC_11db);
+    // --- Watchdog: subscribe loopTask ---
+    enableLoopWDT();
 
-  // Initialize Onboard OLED (400 kHz fast mode)
-  initOLED();
+    // --- Sampler task on core 0 ---
+    xTaskCreatePinnedToCore(adc_sampler_task, "adc_samp", 3072, NULL, 2, &adc_task_handle, 0);
 
-  // Load Calibration and restore Wh/Ah state from NVS
-  loadCalibrationFromFlash();
+    // --- Radio init with retries ---
+    Serial.println("[RADIO] initializing SX1262...");
+    if (!radio_init_with_retries()) {
+        // permanent failure: show error on OLED, print, reboot after delay
+        display.clear();
+        display.setFont(ArialMT_Plain_16);
+        display.drawString(0, 0, "RADIO INIT FAIL");
+        display.setFont(ArialMT_Plain_10);
+        display.drawString(0, 24, "rebooting...");
+        display.display();
+        Serial.printf("[RADIO] FATAL init failure, rebooting in %d ms\n", RADIO_REBOOT_DELAY_MS);
+        delay(RADIO_REBOOT_DELAY_MS);
+        ESP.restart();
+    }
+    radio.setDio1Action(dio1_isr);
+    Serial.println("[RADIO] ready");
 
-  // Hall Wheel Sensor Interrupt
-  pinMode(PIN_HALL_SENSOR, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(PIN_HALL_SENSOR), onHallPulseISR, FALLING);
+    // airtime report
+    float at_ms = jcapex_airtime_ms(LORA_BANDWIDTH_KHZ, LORA_SPREADING_FACTOR,
+                                    LORA_CODING_RATE, LORA_PREAMBLE_LEN,
+                                    JCAPEX_PACKET_SIZE);
+    Serial.printf("[RF] %d-byte packet airtime ~%.1f ms, interval %d ms, duty ~%.1f%%\n",
+                  JCAPEX_PACKET_SIZE, at_ms, TX_INTERVAL_MS,
+                  jcapex_duty_pct(at_ms, TX_INTERVAL_MS));
 
-  // GPS Hardware UART1 (GPIO 15 RX only; TX=-1 preserves GPIO 17 OLED SDA)
-  Serial1.setRxBufferSize(1024);
-  Serial1.begin(GPS_BAUD_RATE, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
-
-  // Initialize LoRa SX1262
-  initLoRaRadio();
-
-  // Launch Core 0 Continuous 500 Hz Sampling Task (T4)
-#if FEATURE_CORE0_SAMPLING
-  xTaskCreatePinnedToCore(
-    adcSamplingTask,
-    "AdcSampling",
-    4096,
-    NULL,
-    10, // High priority
-    &adcTaskHandle,
-    0   // Pinned strictly to Core 0!
-  );
-  Serial.println(F("[TASK OK] Core 0 Continuous 500 Hz ADC Sampling Engine Running."));
-#endif
-
-  // Initialize Hardware Watchdog on Core 1 Loop
-  initHardwareWatchdog();
-
-  lastTelemetryMs   = millis();
-  lastWhSaveMs      = millis();
-  lastOledRefreshMs = millis();
+    Serial.println("TX ready. Commands: STATUS DIAG CALV CAL_LIST CAL_DEL CAL_CLEAR CAL_LEGACY CAL_TABLE REBOOT");
 }
 
 void loop() {
-  // 1. Kick Hardware Watchdog
-  esp_task_wdt_reset();
+    heltec_loop();          // button + power management
+    feedLoopWDT();
 
-  // 2. Service GPS & Serial Interfaces
-  serviceGPS();
-  serviceSerialCLI();
-  serviceUserButton();
+    gps_service();
+    serial_rx_service();
 
-  uint32_t nowMs = millis();
+    static uint32_t last_tx = 0;
+    if (millis() - last_tx >= TX_INTERVAL_MS) {
+        last_tx = millis();
+        transmit_tick();
+    }
 
-  // 3. Periodic 5 Hz Telemetry Window (200 ms)
-  if (nowMs - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
-    lastTelemetryMs = nowMs;
+    if (millis() - oled_last_update >= OLED_UPDATE_INTERVAL_MS) {
+        oled_last_update = millis();
+        oled_draw();
+    }
 
-    processTelemetryWindow();
-    transmitTelemetryPacket();
-  }
-
-  // 4. Rate-Limited OLED Display Refresh (3 Hz / 333 ms)
-  if (nowMs - lastOledRefreshMs >= OLED_REFRESH_INTERVAL_MS) {
-    lastOledRefreshMs = nowMs;
-    renderOLED();
-  }
-
-  // 5. CAL_LOG periodic raw dump (if enabled by CAL_LOG command)
-  if (calLogModeActive && (nowMs - lastCalLogMs >= 2000UL)) {
-    lastCalLogMs = nowMs;
-    Serial.printf("[CAL_LOG] t_ms=%lu, raw_v_mv=%.1f, raw_i_mv=%.1f, v_calc=%.2fV, i_calc=%.2fA\n",
-                  nowMs, rawBattPinVolts * 1000.0f, rawCurrPinVolts * 1000.0f, batteryVolts, currentAmps);
-  }
+    delay(1); // yield; keep loop non-blocking
 }

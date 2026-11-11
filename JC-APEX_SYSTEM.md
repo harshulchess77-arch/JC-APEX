@@ -580,9 +580,9 @@ BEGIN
   SELECT
     tl.session_id,
     COUNT(*) as total_records,
-    MAX(tl.current) as peak_current,
-    AVG(tl.current) as avg_current,
-    MIN(tl.current) as min_current,
+    MAX(tl.amps) as peak_current,
+    AVG(tl.amps) as avg_current,
+    MIN(tl.amps) as min_current,
     EXTRACT(EPOCH FROM (MAX(tl.created_at) - MIN(tl.created_at))) as duration_seconds,
     AVG(tl.rssi) as avg_rssi,
     AVG(tl.snr) as avg_snr
@@ -590,7 +590,7 @@ BEGIN
   WHERE tl.session_id = session_id_param
   GROUP BY tl.session_id;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = public;
 ```
 
 ---

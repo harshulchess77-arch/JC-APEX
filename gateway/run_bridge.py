@@ -406,10 +406,12 @@ class UnifiedTelemetryBridge:
                     total_laps=20,
                 )
 
-                # Log and broadcast recommendations
+                # Log recommendations as ONE batch insert (was N+1),
+                # then broadcast each via realtime path
                 for rec in recommendations:
                     print(f"[AI ORACLE][{rec.category}][{rec.priority}] {rec.message}")
-                    self.ai_oracle.log_recommendation_to_supabase(rec)
+                self.ai_oracle.log_recommendations_to_supabase(recommendations)
+                for rec in recommendations:
                     self.ai_oracle.broadcast_recommendation(rec)
 
             except Exception as e:

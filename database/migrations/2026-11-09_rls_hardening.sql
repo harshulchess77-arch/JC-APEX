@@ -41,6 +41,7 @@ DROP POLICY IF EXISTS "telemetry_logs_insert_service" ON public.telemetry_logs;
 DROP POLICY IF EXISTS "telemetry_logs_select_all" ON public.telemetry_logs;
 DROP POLICY IF EXISTS "public_allow_anon_insert" ON public.telemetry_logs;
 DROP POLICY IF EXISTS "public_allow_anon_read" ON public.telemetry_logs;
+DROP POLICY IF EXISTS "telemetry_logs_select_anon" ON public.telemetry_logs;
 
 -- Web dashboard + realtime subscriptions read as anon
 CREATE POLICY "telemetry_logs_select_anon" ON public.telemetry_logs
@@ -59,6 +60,9 @@ DROP POLICY IF EXISTS "commands_allow_insert" ON public.commands;
 DROP POLICY IF EXISTS "commands_allow_select" ON public.commands;
 DROP POLICY IF EXISTS "commands_allow_update" ON public.commands;
 DROP POLICY IF EXISTS "commands_allow_delete" ON public.commands;
+DROP POLICY IF EXISTS "commands_select_all" ON public.commands;
+DROP POLICY IF EXISTS "commands_insert_anon" ON public.commands;
+DROP POLICY IF EXISTS "commands_update_anon" ON public.commands;
 
 CREATE POLICY "commands_select_all" ON public.commands
     FOR SELECT TO anon, authenticated USING (true);
@@ -79,6 +83,8 @@ CREATE POLICY "commands_update_anon" ON public.commands
 DROP POLICY IF EXISTS "race_flags_allow_all" ON public.race_flags;
 DROP POLICY IF EXISTS "race_flags_allow_update" ON public.race_flags;
 DROP POLICY IF EXISTS "race_flags_allow_select" ON public.race_flags;
+DROP POLICY IF EXISTS "race_flags_select_all" ON public.race_flags;
+DROP POLICY IF EXISTS "race_flags_update_anon" ON public.race_flags;
 
 CREATE POLICY "race_flags_select_all" ON public.race_flags
     FOR SELECT TO anon, authenticated USING (true);
@@ -101,6 +107,7 @@ DROP POLICY IF EXISTS "Authenticated users can view ai_recommendations" ON publi
 DROP POLICY IF EXISTS "Authenticated users can insert ai_recommendations" ON public.ai_recommendations;
 DROP POLICY IF EXISTS "Authenticated users can update ai_recommendations" ON public.ai_recommendations;
 DROP POLICY IF EXISTS "Authenticated users can delete ai_recommendations" ON public.ai_recommendations;
+DROP POLICY IF EXISTS "ai_recommendations_select_anon" ON public.ai_recommendations;
 
 CREATE POLICY "ai_recommendations_select_anon" ON public.ai_recommendations
     FOR SELECT TO anon, authenticated USING (true);
@@ -116,6 +123,7 @@ DROP POLICY IF EXISTS "oracle_recommendations_allow_insert" ON public.oracle_rec
 DROP POLICY IF EXISTS "oracle_recommendations_allow_select" ON public.oracle_recommendations;
 DROP POLICY IF EXISTS "oracle_recommendations_allow_update" ON public.oracle_recommendations;
 DROP POLICY IF EXISTS "oracle_recommendations_allow_delete" ON public.oracle_recommendations;
+DROP POLICY IF EXISTS "oracle_recommendations_select_anon" ON public.oracle_recommendations;
 
 CREATE POLICY "oracle_recommendations_select_anon" ON public.oracle_recommendations
     FOR SELECT TO anon, authenticated USING (true);
@@ -132,6 +140,7 @@ DROP POLICY IF EXISTS "race_commands_allow_all" ON public.race_commands;
 DROP POLICY IF EXISTS "race_commands_allow_insert" ON public.race_commands;
 DROP POLICY IF EXISTS "race_commands_allow_select" ON public.race_commands;
 DROP POLICY IF EXISTS "race_commands_allow_update" ON public.race_commands;
+DROP POLICY IF EXISTS "race_commands_select_anon" ON public.race_commands;
 
 CREATE POLICY "race_commands_select_anon" ON public.race_commands
     FOR SELECT TO anon, authenticated USING (true);

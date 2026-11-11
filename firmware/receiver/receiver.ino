@@ -1,614 +1,497 @@
 /**
  * ============================================================================
- * JC-APEX ELECTRATHON TELEMETRY SYSTEM — RECEIVER (RX) FIRMWARE v3.0
+ * JC-APEX TELEMETRY — RECEIVER (PIT/GATEWAY NODE) v3.0 — FROZEN HARDWARE
  * ============================================================================
- * Target MCU : Heltec WiFi LoRa 32 (V3) [ESP32-S3 + Semtech SX1262]
- * Interface  : USB-C Serial JSON Stream (115200 baud) for Python Pit Gateway
- * Onboard UI : SSD1306 128x64 OLED Pit Monitor
- * RF Link    : 915.0 MHz | BW 125 kHz | SF7 | CR 4/5 | Sync 0x12
+ * Board : Heltec WiFi LoRa 32 (V3) — ESP32-S3 + SX1262 + SSD1306
+ * Radio : SX1262 LoRa 905.2 MHz / BW 250 kHz / SF9 / CR 4/7 / sync 0x12
+ * Link  : interrupt-driven RX (DIO1) -> validate -> JSON lines @115200
+ *         to the Python gateway + 1 Hz STATUS heartbeat + OLED status.
+ *
+ * GATEWAY CONTRACT (gateway/run_bridge.py):
+ *   Telemetry line: {"id":seq,"seq":n,"volts":V,"lat":..,"lng":..,
+ *                    "sats":n,"speed_g":mph,"rssi":dBm,"snr":dB,
+ *                    "boot":n,"uptime_ms":ms,"flags":n,"loss_pct":f,
+ *                    "hdop":f,"fix_age_ms":ms,"vmin":V,"vmax":V,
+ *                    "raw_mv":mV,"quality":0-100,"cal_id":n,"utc":n,"t_ms":ms}
+ *   Heartbeat line: {"type":"status","link":bool,"last_rx_age_ms":ms,
+ *                    "ok":n,"bad":n,"loss_pct":f,"rssi":dBm,"snr":dB}
+ *
+ * SERIAL COMMANDS: STATUS | SIM | SIM_OFF | REBOOT
+ *
+ * !!! NEVER transmit without an antenna attached (PA damage). !!!
  * ============================================================================
  */
 
-#include <Arduino.h>
-#include <Wire.h>
-#include <RadioLib.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <heltec_unofficial.h>
+#include <Preferences.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 
-#include "esp_task_wdt.h"
-#include "esp_system.h"
-
-#include "config.h"
 #include "../common/jcapex_protocol.h"
+#include "config.h"
 
-// ============================================================================
-// 1. HARDWARE INSTANCES & DATA STRUCTURES
-// ============================================================================
+// ---------------------------------------------------------------------------
+// GLOBALS
+// ---------------------------------------------------------------------------
 
-Adafruit_SSD1306 display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, PIN_OLED_RST);
-SX1262 radio = new Module(PIN_LORA_NSS, PIN_LORA_DIO1, PIN_LORA_NRST, PIN_LORA_BUSY);
+Preferences prefs;
 
-// State Flags
-volatile bool packetReadyFlag     = false;
-bool          oledReady           = false;
-bool          simulationMode      = false;
+// --- Radio RX state ---------------------------------------------------------
+static volatile bool dio1_flag = false;
+static bool     rx_in_progress = false;
+static uint8_t  rx_buf[RX_BUFFER_SIZE];
+static float    last_rssi = 0.0f, last_snr = 0.0f;
+static uint32_t last_packet_ms = 0;
+static uint32_t radio_init_ms = 0;
+static uint32_t radio_reinits = 0;
 
-// Statistics & Health Counters
-uint32_t totalPacketsOk           = 0;
-uint32_t badCrcCount              = 0;
-uint32_t badLenCount              = 0;
-uint32_t badVersionCount          = 0;
-uint32_t badMagicCount            = 0;
-uint32_t badRadioReadCount        = 0;
-uint32_t lostPacketCount          = 0;
-uint32_t txRebootCount            = 0;
-uint32_t radioSelfHealCount       = 0;
+// --- Link stats ---------------------------------------------------------------
+static JCApexLinkStats link_stats;
+static uint32_t reject_bad_len = 0, reject_bad_magic = 0,
+                 reject_bad_version = 0, reject_bad_crc = 0;
+static uint32_t version_mismatch_seen = 0;
 
-uint32_t lastPacketRxMs           = 0;
-uint32_t lastHeartbeatMs          = 0;
-uint32_t lastOledRefreshMs        = 0;
-uint32_t lastRadioHealCheckMs     = 0;
+// --- Last decoded packet (for OLED/heartbeat) ----------------------------------
+static JCApexPacket last_pkt;
+static bool     have_pkt = false;
+static float    last_volts = 0.0f, last_speed = 0.0f;
+static uint8_t  last_sats = 0, last_flags = 0;
+static uint8_t  last_quality = 0;
 
-// Tracking sequence numbers for gap/loss calculation
-uint16_t lastSeqNumber            = 0;
-uint16_t lastBootCounter          = 0;
-bool     firstPacketReceived      = false;
+// --- System --------------------------------------------------------------------
+static uint16_t boot_count = 0;
+static bool     safe_mode = false;
+static const char* reset_reason_str = "UNKNOWN";
+static esp_reset_reason_t reset_reason = ESP_RST_UNKNOWN;
+static uint8_t  oled_page = 0;
+static uint32_t oled_last_update = 0;
 
-// Last decoded telemetry frame
-JCApexTelemetry lastKnownTelem;
+// --- Commands -------------------------------------------------------------------
+static char     cmd_buf[96];
+static uint8_t  cmd_len = 0;
 
-// Non-blocking Serial Command Buffer
-char     serialLineBuffer[48];
-uint8_t  serialLinePos            = 0;
+// --- Simulation ------------------------------------------------------------------
+static bool     sim_mode = false;
+static uint32_t sim_seq = SIM_SEQ_START;
+static uint32_t sim_last_ms = 0;
+static int32_t  sim_lat_x1e7 = 339500000;   // demo coords (overridable)
+static int32_t  sim_lng_x1e7 = -84550000;
 
-// Forward Declarations
-void     initOLED();
-void     updateOLED();
-void     showFatalErrorOLED(const char* title, int errorCode);
-void     processIncomingPacket(const uint8_t* buffer, size_t length);
-void     emitHeartbeatStatus();
-void     serviceSimulationEngine();
+// ---------------------------------------------------------------------------
+// UTILITIES
+// ---------------------------------------------------------------------------
 
-// ============================================================================
-// 2. INTERRUPT SERVICE ROUTINES (ISRs)
-// ============================================================================
-
-void IRAM_ATTR onPacketReceivedISR() {
-  packetReadyFlag = true;
+static const char* reset_reason_name(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:  return "POWERON";
+        case ESP_RST_EXT:      return "EXT";
+        case ESP_RST_SW:       return "SW";
+        case ESP_RST_PANIC:    return "PANIC";
+        case ESP_RST_INT_WDT:  return "INT_WDT";
+        case ESP_RST_TASK_WDT: return "TASK_WDT";
+        case ESP_RST_WDT:      return "WDT";
+        case ESP_RST_DEEPSLEEP:return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT: return "BROWNOUT";
+        case ESP_RST_SDIO:     return "SDIO";
+        default:               return "UNKNOWN";
+    }
 }
 
-// ============================================================================
-// 3. HARDWARE WATCHDOG
-// ============================================================================
+// ---------------------------------------------------------------------------
+// RADIO
+// ---------------------------------------------------------------------------
 
-void initHardwareWatchdog() {
-#if ESP_IDF_VERSION_MAJOR >= 5
-  esp_task_wdt_config_t twdt_config = {
-    .timeout_ms = WDT_TIMEOUT_SECONDS * 1000,
-    .idle_core_mask = 0,
-    .trigger_panic = true,
-  };
-  esp_task_wdt_reconfigure(&twdt_config);
-#else
-  esp_task_wdt_init(WDT_TIMEOUT_SECONDS, true);
+static void IRAM_ATTR dio1_isr(void) {
+    dio1_flag = true;
+}
+
+static int16_t radio_init_once(void) {
+    ConfigLoRa_t cfg;   // RadioLib 7.x: frequency in MHz, bandwidth in kHz
+    cfg.frequency       = LORA_FREQ_MHZ;
+    cfg.bandwidth       = LORA_BANDWIDTH_KHZ;
+    cfg.spreadingFactor = LORA_SPREADING_FACTOR;
+    cfg.codingRate      = LORA_CODING_RATE;
+    cfg.syncWord        = LORA_SYNC_WORD;
+    cfg.power           = 0;               // RX node: PA off-ish (0 dBm max)
+    cfg.preambleLength  = LORA_PREAMBLE_LEN;
+    return radio.begin(cfg);
+}
+
+static bool radio_reinit(void) {
+    int16_t state = RADIOLIB_ERR_NONE;
+    for (int i = 0; i < RADIO_INIT_MAX_RETRIES; i++) {
+        state = radio_init_once();
+        if (state == RADIOLIB_ERR_NONE) {
+            radio.setDio1Action(dio1_isr);
+            rx_in_progress = false;
+            radio_reinits++;
+            radio_init_ms = millis();
+            Serial.printf("[RADIO] init ok (reinit #%lu)\n", (unsigned long)radio_reinits);
+            return true;
+        }
+        Serial.printf("[RADIO] init attempt %d failed: %d\n", i + 1, state);
+        delay(RADIO_INIT_BACKOFF_MS << i);
+    }
+    Serial.println("[RADIO] init failed permanently");
+    return false;
+}
+
+static void radio_arm_rx(void) {
+    // always re-arm after every packet/error; infinite timeout = stay in RX
+    int16_t st = radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF);
+    if (st != RADIOLIB_ERR_NONE) {
+        Serial.printf("[RX] startReceive failed: %d - re-init\n", st);
+        radio_reinit();
+        radio_arm_rx();
+    } else {
+        rx_in_progress = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PACKET -> JSON (gateway contract; printf only, no heap String churn)
+// ---------------------------------------------------------------------------
+
+static uint8_t compute_quality(const JCApexPacket* p) {
+    int q = 100;
+    if (!(p->flags & JCAPEX_FLAG_GPS_VALID)) q -= 30;
+    if (p->flags & JCAPEX_FLAG_GPS_STALE)  q -= 10;
+    if (p->flags & JCAPEX_FLAG_VOLT_CLIPPED) q -= 15;
+    if (p->flags & JCAPEX_FLAG_ADC_FAULT) q -= 25;
+    if (p->hdop > 30) q -= 10; // hdop > 3.0
+    if (q < 0) q = 0;
+    return (uint8_t)q;
+}
+
+static void emit_data_json(const JCApexPacket* p, bool sim) {
+    float volts   = p->volts / 100.0f;
+    float vmin    = p->vmin  / 100.0f;
+    float vmax    = p->vmax  / 100.0f;
+    float lat     = p->lat / 1e7;
+    float lng     = p->lng / 1e7;
+    float speed   = p->speed / 100.0f;
+    float hdop    = p->hdop / 10.0f;
+    uint32_t fix_age_ms = (uint32_t)p->fix_age * 50UL;
+    if (p->fix_age == 255) fix_age_ms = 0;
+    uint32_t loss_x10 = (uint32_t)(jcapex_link_loss_pct(&link_stats) * 10.0f);
+
+    Serial.printf(
+        "{\"id\":%u,\"seq\":%u,\"boot\":%u,\"uptime_ms\":%lu,\"utc\":%lu,"
+        "\"t_ms\":%lu,\"volts\":%.2f,\"lat\":%.7f,\"lng\":%.7f,\"sats\":%u,"
+        "\"speed_g\":%.2f,\"hdop\":%.1f,\"fix_age_ms\":%lu,"
+        "\"vmin\":%.2f,\"vmax\":%.2f,\"raw_mv\":%u,\"cal_id\":%u,"
+        "\"flags\":%u,\"quality\":%u,\"loss_pct\":%.1f,"
+        "\"rssi\":%.1f,\"snr\":%.1f%s}\n",
+        (unsigned)p->seq, (unsigned)p->seq, (unsigned)p->boot,
+        (unsigned long)p->uptime_ms, (unsigned long)p->gps_utc,
+        (unsigned long)millis(),
+        volts, lat, lng, (unsigned)p->sats, speed, hdop,
+        (unsigned long)fix_age_ms,
+        vmin, vmax, (unsigned)p->raw_mv, (unsigned)p->cal_id,
+        (unsigned)p->flags, (unsigned)compute_quality(p),
+        (float)loss_x10 / 10.0f,
+        last_rssi, last_snr,
+        sim ? ",\"sim\":true" : "");
+}
+
+static void emit_heartbeat(void) {
+    bool link_up = (link_stats.rx_ok > 0) && ((millis() - last_packet_ms) < LINK_LOST_AGE_MS);
+    uint32_t age = link_stats.rx_ok ? (millis() - last_packet_ms) : 0;
+    Serial.printf(
+        "{\"type\":\"status\",\"link\":%s,\"last_rx_age_ms\":%lu,"
+        "\"ok\":%lu,\"bad\":%lu,\"loss_pct\":%.1f,"
+        "\"rssi\":%.1f,\"snr\":%.1f,\"reinits\":%lu}\n",
+        link_up ? "true" : "false",
+        (unsigned long)age,
+        (unsigned long)link_stats.rx_ok, (unsigned long)link_stats.rx_bad,
+        jcapex_link_loss_pct(&link_stats),
+        last_rssi, last_snr, (unsigned long)radio_reinits);
+}
+
+// ---------------------------------------------------------------------------
+// RX ISR HANDLER (main loop context)
+// ---------------------------------------------------------------------------
+
+static void handle_rx_event(void) {
+    dio1_flag = false;
+    uint32_t irq = radio.getIrqFlags();
+    if (irq & (1UL << RADIOLIB_IRQ_RX_DONE)) {
+        size_t len = radio.getPacketLength(false);
+        if (len > RX_BUFFER_SIZE) len = RX_BUFFER_SIZE;
+        int16_t st = radio.readData(rx_buf, len);
+        last_rssi = radio.getRSSI();
+        last_snr  = radio.getSNR();
+        last_packet_ms = millis();
+        if (st == RADIOLIB_ERR_NONE) {
+            JCApexPacket pkt;
+            JCApexResult r = jcapex_decode(rx_buf, len, &pkt);
+            if (r == JCAPEX_OK) {
+                jcapex_link_feed(&link_stats, pkt.seq, pkt.boot);
+                last_pkt = pkt;
+                have_pkt = true;
+                last_volts = pkt.volts / 100.0f;
+                last_speed = pkt.speed / 100.0f;
+                last_sats  = pkt.sats;
+                last_flags = pkt.flags;
+                last_quality = compute_quality(&pkt);
+                emit_data_json(&pkt, false);
+            } else {
+                link_stats.rx_bad++;
+                int idx = jcapex_reject_index(r);
+                switch (idx) {
+                    case JCAPEX_REJECT_BAD_LEN:     reject_bad_len++; break;
+                    case JCAPEX_REJECT_BAD_MAGIC:   reject_bad_magic++; break;
+                    case JCAPEX_REJECT_BAD_VERSION:
+                        reject_bad_version++;
+                        version_mismatch_seen++;
+                        break;
+                    case JCAPEX_REJECT_BAD_CRC:     reject_bad_crc++; break;
+                }
+#if RX_DEBUG_BANNERS
+                Serial.printf("[RX] reject len=%u reason=%d\n", (unsigned)len, r);
 #endif
-  esp_task_wdt_add(NULL);
+            }
+        }
+    }
+    // always re-arm (RX_DONE, CRC_ERR, TIMEOUT or header err all land here)
+    radio_arm_rx();
 }
 
-// ============================================================================
-// 4. OLED PIT-LANE DISPLAY ENGINE
-// ============================================================================
+// ---------------------------------------------------------------------------
+// SIMULATION (test gateway + web without the car)
+// ---------------------------------------------------------------------------
 
-void initOLED() {
-  pinMode(PIN_VEXT, OUTPUT);
-  digitalWrite(PIN_VEXT, LOW); // Enable 3.3V power to OLED
-  delay(50);
+static void sim_tick(void) {
+    if (!sim_mode) return;
+    if (millis() - sim_last_ms < SIM_INTERVAL_MS) return;
+    sim_last_ms = millis();
 
-  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
-  Wire.setClock(OLED_I2C_CLOCK); // 400 kHz Fast I2C
+    static JCApexPacket p;
+    memset(&p, 0, sizeof(p));
+    p.seq = (uint16_t)sim_seq++;
+    p.boot = 1;
+    p.uptime_ms = millis();
+    p.lat = (int32_t)sim_lat_x1e7;
+    p.lng = (int32_t)sim_lng_x1e7;
+    p.speed = 5500;                    // 55.00 mph demo
+    p.fix_age = 2;                     // 100 ms
+    p.hdop = 10;                       // 1.0
+    p.sats = 9;
+    p.volts = 5123;                    // 51.23 V
+    p.vmin = 5110; p.vmax = 5135;
+    p.raw_mv = 2778;
+    p.cal_id = 1;
+    p.flags = JCAPEX_FLAG_GPS_VALID | JCAPEX_FLAG_CALIBRATED;
+    jcapex_encode(&p, rx_buf, sizeof(rx_buf));
+    // reuse the real emit path for identical formatting
+    JCApexPacket dec;
+    jcapex_decode(rx_buf, JCAPEX_PACKET_SIZE, &dec);
+    last_rssi = -65.0f; last_snr = 7.5f;
+    have_pkt = true; last_pkt = dec;
+    last_volts = dec.volts / 100.0f; last_speed = dec.speed / 100.0f;
+    last_sats = dec.sats; last_flags = dec.flags;
+    last_quality = compute_quality(&dec);
+    emit_data_json(&dec, true);
+}
 
-  if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    oledReady = true;
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.println(F("JC-APEX PIT RECEIVER"));
-    display.setCursor(0, 14);
-    display.println(F("Firmware v3.0 Race"));
-    display.setCursor(0, 28);
-    display.println(F("Waiting for Car TX..."));
+// ---------------------------------------------------------------------------
+// SERIAL COMMANDS
+// ---------------------------------------------------------------------------
+
+static void cmd_status(void) {
+    Serial.println("===== JC-APEX RX STATUS =====");
+    Serial.printf("uptime=%lums boot=%u reset=%s safe=%d\n",
+                  (unsigned long)millis(), boot_count, reset_reason_str, safe_mode);
+    Serial.printf("rx_ok=%lu rx_bad=%lu gaps=%lu loss=%.1f%% reboots=%lu reinits=%lu\n",
+                  (unsigned long)link_stats.rx_ok, (unsigned long)link_stats.rx_bad,
+                  (unsigned long)link_stats.gaps, jcapex_link_loss_pct(&link_stats),
+                  (unsigned long)link_stats.rx_reboots, (unsigned long)radio_reinits);
+    Serial.printf("rejects: len=%lu magic=%lu ver=%lu crc=%lu ver_mismatch=%lu\n",
+                  (unsigned long)reject_bad_len, (unsigned long)reject_bad_magic,
+                  (unsigned long)reject_bad_version, (unsigned long)reject_bad_crc,
+                  (unsigned long)version_mismatch_seen);
+    Serial.printf("last: V=%.2f spd=%.1f sats=%u rssi=%.1f snr=%.1f age=%lums flags=0x%02X q=%u\n",
+                  last_volts, last_speed, last_sats, last_rssi, last_snr,
+                  have_pkt ? (unsigned long)(millis() - last_packet_ms) : 0,
+                  last_flags, last_quality);
+    Serial.printf("sim=%d\n", sim_mode);
+    Serial.println("================================");
+}
+
+static void handle_command(char* line) {
+    while (*line == ' ' || *line == '\t') line++;
+    char* end = line + strlen(line);
+    while (end > line && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ')) *--end = 0;
+    if (!*line) return;
+
+    if (!strcasecmp(line, "STATUS")) { cmd_status(); return; }
+    if (!strcasecmp(line, "SIM")) {
+        sim_mode = true; sim_last_ms = 0;
+        Serial.println("[SIM] ON - emitting fake telemetry (marked sim:true)");
+        return;
+    }
+    if (!strcasecmp(line, "SIM_OFF")) {
+        sim_mode = false;
+        Serial.println("[SIM] OFF");
+        return;
+    }
+    if (!strcasecmp(line, "REBOOT")) { Serial.println("[CMD] rebooting"); delay(50); ESP.restart(); }
+    Serial.printf("[CMD] unknown: %s\n", line);
+}
+
+static void serial_rx_service(void) {
+    while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n' || c == '\r') {
+            if (cmd_len > 0) {
+                cmd_buf[cmd_len] = 0;
+                handle_command(cmd_buf);
+                cmd_len = 0;
+            }
+        } else if (cmd_len < sizeof(cmd_buf) - 1) {
+            cmd_buf[cmd_len++] = c;
+        } else {
+            cmd_len = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OLED
+// ---------------------------------------------------------------------------
+
+static void oled_draw(void) {
+    display.clear();
+    display.setFont(ArialMT_Plain_10);
+    char line[26];
+    uint32_t age = have_pkt ? (millis() - last_packet_ms) : 0xFFFFFFFFUL;
+    bool link_lost = !have_pkt || age > LINK_LOST_AGE_MS;
+
+    if (link_lost) {
+        display.setFont(ArialMT_Plain_16);
+        display.drawString(0, 8, "SIGNAL LOST");
+        display.setFont(ArialMT_Plain_10);
+        snprintf(line, sizeof(line), "age %lus", (unsigned long)(age / 1000));
+        display.drawString(0, 30, line);
+        snprintf(line, sizeof(line), "ok=%lu bad=%lu", (unsigned long)link_stats.rx_ok, (unsigned long)link_stats.rx_bad);
+        display.drawString(0, 42, line);
+    } else {
+        // big RSSI
+        display.setFont(ArialMT_Plain_24);
+        snprintf(line, sizeof(line), "%.0f", last_rssi);
+        display.drawString(0, 0, line);
+        display.setFont(ArialMT_Plain_10);
+        snprintf(line, sizeof(line), "dBm  snr %.1f", last_snr);
+        display.drawString(0, 26, line);
+        snprintf(line, sizeof(line), "age %lums loss %.1f%%", (unsigned long)age, jcapex_link_loss_pct(&link_stats));
+        display.drawString(0, 38, line);
+        snprintf(line, sizeof(line), "%.1fV %.0fmph %us", last_volts, last_speed, last_sats);
+        display.drawString(0, 50, line);
+    }
+
+    // warnings
+    char warn[40] = "";
+    if (have_pkt && (last_flags & JCAPEX_FLAG_VOLT_CLIPPED)) strcat(warn, "CLIP ");
+    if (have_pkt && (last_flags & JCAPEX_FLAG_GPS_STALE))   strcat(warn, "GPS-STALE ");
+    if (have_pkt && (last_flags & JCAPEX_FLAG_SAFE_MODE))   strcat(warn, "SAFE ");
+    if (version_mismatch_seen) strcat(warn, "VER! ");
+    if (warn[0]) display.drawString(0, 56, warn);
+
     display.display();
-  }
 }
 
-void showFatalErrorOLED(const char* title, int errorCode) {
-  if (!oledReady) return;
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println(F("!!! RECEIVER ERROR !!!"));
-  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
-  display.setCursor(0, 16);
-  display.println(title);
-  display.setCursor(0, 30);
-  display.printf("Error Code: %d\n", errorCode);
-  display.setCursor(0, 44);
-  display.println(F("Rebooting in 5s..."));
-  display.display();
-}
+// ---------------------------------------------------------------------------
+// BOOT COUNTER / SAFE MODE
+// ---------------------------------------------------------------------------
 
-void updateOLED() {
-  if (!oledReady) return;
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-
-  uint32_t nowMs = millis();
-  bool linkActive = (totalPacketsOk > 0) && (nowMs - lastPacketRxMs <= LINK_TIMEOUT_MS);
-  float lossPct = (totalPacketsOk + lostPacketCount > 0) ?
-                  ((float)lostPacketCount * 100.0f) / (float)(totalPacketsOk + lostPacketCount) : 0.0f;
-
-  if (simulationMode) {
-    // Simulation Banner
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.printf("SIM MODE | PKT #%u", lastKnownTelem.seq);
-    display.drawLine(0, 9, 127, 9, SSD1306_WHITE);
-
-    display.setCursor(0, 12);
-    display.printf("%5.1fV | %5.2fA | %.0fWh", lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh_total);
-
-    display.setCursor(0, 24);
-    display.setTextSize(2);
-    if (lastKnownTelem.watts >= 1000.0f) {
-      display.printf("%.2f kW", lastKnownTelem.watts / 1000.0f);
-    } else {
-      display.printf("%.0f W", lastKnownTelem.watts);
+static void boot_counter_update(void) {
+    uint8_t abnormal = prefs.getUChar(NVS_KEY_ABNORMAL_RESETS, 0);
+    if (reset_reason == ESP_RST_POWERON || reset_reason == ESP_RST_DEEPSLEEP) {
+        abnormal = 0;
+    } else if (abnormal < 250) {
+        abnormal++;
     }
-
-    display.setTextSize(1);
-    display.setCursor(0, 43);
-    display.printf("Hall:%.1f | GPS:%.1fmph", lastKnownTelem.hall_speed_mph, lastKnownTelem.gps_speed_mph);
-
-    display.setCursor(0, 55);
-    display.printf("SIM OK:%lu | LOSS:0%%", totalPacketsOk);
-    display.display();
-    return;
-  }
-
-  if (linkActive) {
-    // ------------------------------------------------------------------------
-    // LINK ACTIVE: REAL-TIME RACE MONITOR
-    // ------------------------------------------------------------------------
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.printf("RX #%u | %ddBm | L:%.0f%%", lastKnownTelem.seq, lastKnownTelem.rssi, lossPct);
-    display.drawLine(0, 9, 127, 9, SSD1306_WHITE);
-
-    // Row 1: Electricals
-    display.setCursor(0, 12);
-    display.printf("%5.1fV | %5.2fA | %.0fWh", lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh_total);
-
-    // Row 2: Power (Large text)
-    display.setCursor(0, 24);
-    display.setTextSize(2);
-    if (lastKnownTelem.watts >= 1000.0f) {
-      display.printf("%.2f kW", lastKnownTelem.watts / 1000.0f);
-    } else {
-      display.printf("%.0f W", lastKnownTelem.watts);
+    prefs.putUChar(NVS_KEY_ABNORMAL_RESETS, abnormal);
+    if (abnormal >= 5) {
+        safe_mode = true;
+        Serial.printf("[SAFE] %d abnormal resets -> SAFE MODE\n", abnormal);
     }
-
-    // Row 3: Kinematics
-    display.setTextSize(1);
-    display.setCursor(0, 43);
-    display.printf("Hall:%.1f | GPS:%.1fmph", lastKnownTelem.hall_speed_mph, lastKnownTelem.gps_speed_mph);
-
-    // Row 4: Quality & Flags
-    display.setCursor(0, 55);
-    display.printf("SNR:%.1fdB | OK:%lu", lastKnownTelem.snr, totalPacketsOk);
-    if (lastKnownTelem.status_flags & JCAPEX_FLAG_VOLT_CLIPPED) {
-      display.setCursor(102, 55);
-      display.print(F("[CLIP]"));
-    }
-
-  } else {
-    // ------------------------------------------------------------------------
-    // LINK LOST / OUT OF RANGE STATE
-    // ------------------------------------------------------------------------
-    uint32_t ageSeconds = (totalPacketsOk > 0) ? (nowMs - lastPacketRxMs) / 1000UL : 0;
-
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.printf("PIT MONITOR | LOSS:%.1f%%", lossPct);
-    display.drawLine(0, 9, 127, 9, SSD1306_WHITE);
-
-    display.setCursor(0, 14);
-    display.setTextSize(2);
-    display.println(F("SIGNAL LOST"));
-
-    display.setTextSize(1);
-    display.setCursor(0, 34);
-    if (totalPacketsOk == 0) {
-      display.println(F("Awaiting first TX..."));
-    } else {
-      display.printf("Silent for: %lu seconds\n", ageSeconds);
-      display.setCursor(0, 45);
-      display.printf("Last: %.1fV | %.1fA | %.0fWh",
-                     lastKnownTelem.volts, lastKnownTelem.amps, lastKnownTelem.wh_total);
-    }
-
-    display.setCursor(0, 55);
-    display.printf("Total OK:%lu | Bad:%lu",
-                   totalPacketsOk, (badCrcCount + badLenCount + badVersionCount + badMagicCount));
-  }
-
-  display.display();
+    boot_count = prefs.getUShort(NVS_KEY_BOOT_COUNT, 0);
+    boot_count++;
+    if (boot_count == 0) boot_count = 1;
+    prefs.putUShort(NVS_KEY_BOOT_COUNT, boot_count);
 }
 
-// ============================================================================
-// 5. PACKET DECODE & SERIAL PUBLISHING
-// ============================================================================
-
-void processIncomingPacket(const uint8_t* buffer, size_t length) {
-  JCApexTelemetry telem;
-  memset(&telem, 0, sizeof(telem));
-
-  JCApexDecodeResult res = jcapex_unpack(buffer, length, &telem);
-
-  if (res != JCAPEX_DECODE_OK) {
-    switch (res) {
-      case JCAPEX_DECODE_ERR_BAD_CRC:     badCrcCount++; break;
-      case JCAPEX_DECODE_ERR_BAD_LEN:     badLenCount++; break;
-      case JCAPEX_DECODE_ERR_BAD_VERSION: badVersionCount++; break;
-      case JCAPEX_DECODE_ERR_BAD_MAGIC:   badMagicCount++; break;
-      default: break;
-    }
-    return;
-  }
-
-  // Extract RF signal metrics from SX1262
-  telem.rssi = (int16_t)roundf(radio.getRSSI());
-  telem.snr  = radio.getSNR();
-
-  uint32_t nowMs = millis();
-  totalPacketsOk++;
-  lastPacketRxMs = nowMs;
-
-  // Sequence Gap and Packet Loss Detection
-  if (!firstPacketReceived) {
-    firstPacketReceived = true;
-    lastSeqNumber       = telem.seq;
-    lastBootCounter     = telem.boot_count;
-  } else if (telem.boot_count != lastBootCounter) {
-    // Transmitter rebooted: update boot tracking without penalizing sequence gap
-    txRebootCount++;
-    lastBootCounter = telem.boot_count;
-    lastSeqNumber   = telem.seq;
-  } else {
-    // Normal sequence increment check
-    uint16_t expectedSeq = (lastSeqNumber + 1) & 0xFFFF;
-    if (telem.seq > expectedSeq) {
-      uint16_t gap = telem.seq - expectedSeq;
-      lostPacketCount += gap;
-    }
-    lastSeqNumber = telem.seq;
-  }
-
-  float lossPct = (totalPacketsOk + lostPacketCount > 0) ?
-                  ((float)lostPacketCount * 100.0f) / (float)(totalPacketsOk + lostPacketCount) : 0.0f;
-
-  lastKnownTelem = telem;
-
-  // Serialize high-speed JSON for Python Pit Gateway
-  // Format maintains 100% backward compatibility with all legacy gateway keys,
-  // and adds v3.0 extended diagnostics keys for trace packets.
-  char jsonBuf[512];
-  snprintf(jsonBuf, sizeof(jsonBuf),
-           "{\"id\":%u,\"amps\":%.2f,\"volts\":%.2f,\"watts\":%.1f,\"wh\":%.1f,"
-           "\"speed_h\":%.1f,\"speed_g\":%.1f,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%u,"
-           "\"rssi\":%d,\"snr\":%.1f,\"seq\":%u,\"boot\":%u,\"uptime_ms\":%lu,"
-           "\"utc\":%lu,\"hdop\":%.1f,\"flags\":%u,\"loss_pct\":%.1f,\"rx_ms\":%lu,"
-           "\"raw_v_mv\":%.1f,\"raw_i_mv\":%.1f,\"v_min\":%.2f,\"v_max\":%.2f,"
-           "\"i_peak\":%.2f,\"i_rms\":%.2f,\"ah\":%.3f,\"odo_m\":%.1f,"
-           "\"speed_fused\":%.1f,\"speed_conf\":%.1f,\"temp\":%d,\"quality\":%u}\n",
-           telem.seq,
-           telem.amps,
-           telem.volts,
-           telem.watts,
-           telem.wh_total,
-           telem.hall_speed_mph,
-           telem.gps_speed_mph,
-           telem.lat,
-           telem.lng,
-           telem.sats,
-           telem.rssi,
-           telem.snr,
-           telem.seq,
-           telem.boot_count,
-           telem.uptime_ms,
-           telem.gps_utc_time,
-           telem.hdop,
-           telem.status_flags,
-           lossPct,
-           nowMs,
-           telem.raw_v_mv,
-           telem.raw_i_mv,
-           telem.v_min,
-           telem.v_max,
-           telem.i_peak,
-           telem.i_rms,
-           telem.ah_total,
-           telem.odo_meters,
-           telem.fused_speed_mph,
-           telem.speed_sigma_mph,
-           telem.temp_c,
-           telem.quality_score);
-
-  Serial.print(jsonBuf);
-}
-
-// ============================================================================
-// 6. 1 Hz GATEWAY HEARTBEAT STATUS EMISSION
-// ============================================================================
-
-void emitHeartbeatStatus() {
-  uint32_t nowMs = millis();
-  bool linkActive = (totalPacketsOk > 0) && (nowMs - lastPacketRxMs <= LINK_TIMEOUT_MS);
-  uint32_t ageMs  = (totalPacketsOk > 0) ? (nowMs - lastPacketRxMs) : 0;
-  int currentRssi = linkActive ? lastKnownTelem.rssi : 0;
-  float currentSnr = linkActive ? lastKnownTelem.snr : 0.0f;
-  float lossPct   = (totalPacketsOk + lostPacketCount > 0) ?
-                    ((float)lostPacketCount * 100.0f) / (float)(totalPacketsOk + lostPacketCount) : 0.0f;
-  uint32_t totalBad = badCrcCount + badLenCount + badVersionCount + badMagicCount + badRadioReadCount;
-
-  char hbBuf[256];
-  snprintf(hbBuf, sizeof(hbBuf),
-           "{\"type\":\"status\",\"link\":%s,\"last_rx_age_ms\":%lu,\"ok\":%lu,"
-           "\"bad\":%lu,\"loss_pct\":%.1f,\"rssi\":%d,\"snr\":%.1f}\n",
-           linkActive ? "true" : "false",
-           ageMs,
-           totalPacketsOk,
-           totalBad,
-           lossPct,
-           currentRssi,
-           currentSnr);
-
-  Serial.print(hbBuf);
-}
-
-// ============================================================================
-// 7. RADIO INITIALIZATION & SELF-HEALING ENGINE
-// ============================================================================
-
-void initLoRaReceiver() {
-  int state = -1;
-  for (int attempt = 1; attempt <= LORA_INIT_MAX_ATTEMPTS; attempt++) {
-    state = radio.begin(LORA_FREQUENCY_MHZ, LORA_BANDWIDTH_KHZ, LORA_SPREADING_FACTOR,
-                        LORA_CODING_RATE, LORA_SYNC_WORD, LORA_TX_POWER_DBM, LORA_PREAMBLE_LEN);
-    if (state == RADIOLIB_ERR_NONE) break;
-    Serial.printf("{\"error\":\"LORA_INIT_RETRY\",\"attempt\":%d,\"code\":%d}\n", attempt, state);
-    delay(200 * attempt);
-  }
-
-  if (state == RADIOLIB_ERR_NONE) {
-    radio.setDio1Action(onPacketReceivedISR);
-    radio.startReceive();
-    Serial.println(F("{\"info\":\"LORA_RECEIVER_READY\",\"freq\":915.0,\"bw\":125.0,\"sf\":7}"));
-  } else {
-    Serial.printf("{\"error\":\"LORA_INIT_FATAL\",\"code\":%d}\n", state);
-    showFatalErrorOLED("LORA INIT FAILED", state);
-    delay(5000);
-    ESP.restart();
-  }
-}
-
-void checkRadioHealth() {
-  uint32_t nowMs = millis();
-  // If link has been silent for a long time, refresh continuous receive to prevent silicon hangs
-  if (nowMs - lastPacketRxMs > RADIO_SELF_HEAL_MS) {
-    radioSelfHealCount++;
-    radio.standby();
-    delay(5);
-    radio.startReceive();
-    lastRadioHealCheckMs = nowMs;
-  }
-}
-
-// ============================================================================
-// 8. TEST SIMULATION ENGINE (BENCH TESTING WITHOUT HARDWARE)
-// ============================================================================
-
-void serviceSimulationEngine() {
-  static uint32_t lastSimFrameMs = 0;
-  static uint16_t simSeq = 0;
-  static float simAngle = 0.0f;
-
-  uint32_t nowMs = millis();
-  if (nowMs - lastSimFrameMs < 200UL) return; // 5 Hz
-  lastSimFrameMs = nowMs;
-
-  simSeq++;
-  simAngle += 0.08f;
-  if (simAngle > 6.283185f) simAngle -= 6.283185f;
-
-  float spd = 24.0f + 6.0f * sinf(simAngle);
-  float amps = 10.0f + 16.0f * (0.5f + 0.5f * sinf(simAngle));
-  float volts = 52.5f - (0.07f * amps);
-  float watts = volts * amps;
-  float wh = watts * ((float)simSeq * 0.2f / 3600.0f);
-  double lat = 34.149200 + 0.001200 * sin(simAngle);
-  double lng = -83.816400 + 0.001800 * cos(simAngle);
-
-  lastKnownTelem.seq            = simSeq;
-  lastKnownTelem.boot_count     = 1;
-  lastKnownTelem.uptime_ms      = nowMs;
-  lastKnownTelem.gps_utc_time   = 14350000;
-  lastKnownTelem.lat            = lat;
-  lastKnownTelem.lng            = lng;
-  lastKnownTelem.gps_speed_mph  = spd - 0.2f;
-  lastKnownTelem.hall_speed_mph  = spd;
-  lastKnownTelem.fused_speed_mph = spd;
-  lastKnownTelem.speed_sigma_mph = 0.4f;
-  lastKnownTelem.volts           = volts;
-  lastKnownTelem.v_min           = volts - 0.2f;
-  lastKnownTelem.v_max           = volts + 0.2f;
-  lastKnownTelem.amps            = amps;
-  lastKnownTelem.i_peak          = amps * 1.15f;
-  lastKnownTelem.i_rms           = amps;
-  lastKnownTelem.watts           = watts;
-  lastKnownTelem.wh_total        = wh;
-  lastKnownTelem.ah_total        = amps * ((float)simSeq * 0.2f / 3600.0f);
-  lastKnownTelem.odo_meters      = (double)simSeq * 5.0;
-  lastKnownTelem.sats            = 10;
-  lastKnownTelem.hdop            = 1.1f;
-  lastKnownTelem.temp_c          = 28;
-  lastKnownTelem.quality_score   = 99;
-  lastKnownTelem.raw_v_mv        = (volts / 18.447f) * 1000.0f;
-  lastKnownTelem.raw_i_mv        = 1650.0f + (amps * 14.14f);
-  lastKnownTelem.status_flags    = JCAPEX_FLAG_GPS_VALID | JCAPEX_FLAG_ZERO_VALID | JCAPEX_FLAG_HALL_VALID;
-  lastKnownTelem.rssi            = -74;
-  lastKnownTelem.snr             = 9.5f;
-
-  totalPacketsOk++;
-  lastPacketRxMs = nowMs;
-
-  char jsonBuf[512];
-  snprintf(jsonBuf, sizeof(jsonBuf),
-           "{\"id\":%u,\"amps\":%.2f,\"volts\":%.2f,\"watts\":%.1f,\"wh\":%.1f,"
-           "\"speed_h\":%.1f,\"speed_g\":%.1f,\"lat\":%.6f,\"lng\":%.6f,\"sats\":%u,"
-           "\"rssi\":%d,\"snr\":%.1f,\"seq\":%u,\"boot\":%u,\"uptime_ms\":%lu,"
-           "\"utc\":%lu,\"hdop\":%.1f,\"flags\":%u,\"loss_pct\":0.0,\"rx_ms\":%lu,"
-           "\"raw_v_mv\":%.1f,\"raw_i_mv\":%.1f,\"v_min\":%.2f,\"v_max\":%.2f,"
-           "\"i_peak\":%.2f,\"i_rms\":%.2f,\"ah\":%.3f,\"odo_m\":%.1f,"
-           "\"speed_fused\":%.1f,\"speed_conf\":%.1f,\"temp\":%d,\"quality\":%u}\n",
-           simSeq, amps, volts, watts, wh, spd, spd - 0.2f, lat, lng, 10,
-           -74, 9.5f, simSeq, 1, nowMs, 14350000UL, 1.1f, lastKnownTelem.status_flags, nowMs,
-           lastKnownTelem.raw_v_mv, lastKnownTelem.raw_i_mv, lastKnownTelem.v_min, lastKnownTelem.v_max,
-           lastKnownTelem.i_peak, lastKnownTelem.i_rms, lastKnownTelem.ah_total, lastKnownTelem.odo_meters,
-           lastKnownTelem.fused_speed_mph, lastKnownTelem.speed_sigma_mph, lastKnownTelem.temp_c, lastKnownTelem.quality_score);
-
-  Serial.print(jsonBuf);
-}
-
-// ============================================================================
-// 9. SERIAL COMMAND PARSER
-// ============================================================================
-
-void executeCommand(char* cmd) {
-  while (*cmd == ' ' || *cmd == '\t') cmd++;
-  int len = strlen(cmd);
-  while (len > 0 && (cmd[len - 1] == ' ' || cmd[len - 1] == '\r' || cmd[len - 1] == '\n')) {
-    cmd[--len] = '\0';
-  }
-  if (len == 0) return;
-
-  for (int i = 0; cmd[i]; i++) cmd[i] = (char)toupper((unsigned char)cmd[i]);
-
-  if (strcmp(cmd, "SIM") == 0) {
-    simulationMode = true;
-    Serial.println(F("{\"info\":\"SIMULATION_MODE_ENABLED\"}"));
-  } else if (strcmp(cmd, "SIM_OFF") == 0) {
-    simulationMode = false;
-    Serial.println(F("{\"info\":\"SIMULATION_MODE_DISABLED\"}"));
-  } else if (strcmp(cmd, "REBOOT") == 0) {
-    Serial.println(F("{\"info\":\"REBOOTING\"}"));
-    delay(200);
-    ESP.restart();
-  } else if (strcmp(cmd, "STATUS") == 0) {
-    uint32_t nowMs = millis();
-    bool linkActive = (totalPacketsOk > 0) && (nowMs - lastPacketRxMs <= LINK_TIMEOUT_MS);
-    float lossPct = (totalPacketsOk + lostPacketCount > 0) ?
-                    ((float)lostPacketCount * 100.0f) / (float)(totalPacketsOk + lostPacketCount) : 0.0f;
-    Serial.printf("{\"status\":\"ok\",\"firmware\":\"v3.0-rc1\",\"link\":%s,\"ok\":%lu,\"loss_pct\":%.1f,"
-                  "\"bad_crc\":%lu,\"bad_len\":%lu,\"bad_ver\":%lu,\"bad_magic\":%lu,\"reboots\":%lu,\"heals\":%lu}\n",
-                  linkActive ? "true" : "false", totalPacketsOk, lossPct,
-                  badCrcCount, badLenCount, badVersionCount, badMagicCount, txRebootCount, radioSelfHealCount);
-  } else {
-    Serial.printf("{\"error\":\"UNKNOWN_COMMAND\",\"cmd\":\"%s\"}\n", cmd);
-  }
-}
-
-void serviceSerialCLI() {
-  while (Serial.available() > 0) {
-    char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (serialLinePos > 0) {
-        serialLineBuffer[serialLinePos] = '\0';
-        executeCommand(serialLineBuffer);
-        serialLinePos = 0;
-      }
-    } else if (serialLinePos < sizeof(serialLineBuffer) - 1) {
-      serialLineBuffer[serialLinePos++] = c;
-    }
-  }
-}
-
-// ============================================================================
-// 10. SETUP & MAIN EXECUTION
-// ============================================================================
+// ---------------------------------------------------------------------------
+// SETUP / LOOP
+// ---------------------------------------------------------------------------
 
 void setup() {
-  Serial.begin(SERIAL_GATEWAY_BAUD);
-  delay(300);
+    heltec_setup();
+    reset_reason = esp_reset_reason();
+    reset_reason_str = reset_reason_name(reset_reason);
 
-  Serial.println(F("{\"info\":\"JC_APEX_RECEIVER_BOOTING\",\"version\":\"v3.0-rc1\"}"));
+    Serial.println();
+    Serial.println("==============================================");
+    Serial.println(" JC-APEX RX v3.0 (frozen hardware)");
+    Serial.printf(" reset=%s\n", reset_reason_str);
 
-  initOLED();
-  initLoRaReceiver();
-  initHardwareWatchdog();
+    prefs.begin(NVS_NAMESPACE, false);
+    boot_counter_update();
+    jcapex_link_init(&link_stats);
 
-  lastHeartbeatMs      = millis();
-  lastOledRefreshMs    = millis();
-  lastRadioHealCheckMs = millis();
+    enableLoopWDT();
+
+    Serial.println("[RADIO] initializing SX1262 (RX)...");
+    if (!radio_reinit()) {
+        display.clear();
+        display.setFont(ArialMT_Plain_16);
+        display.drawString(0, 0, "RADIO INIT FAIL");
+        display.setFont(ArialMT_Plain_10);
+        display.drawString(0, 24, "rebooting...");
+        display.display();
+        delay(RADIO_REBOOT_DELAY_MS);
+        ESP.restart();
+    }
+    radio_arm_rx();
+
+    float at_ms = jcapex_airtime_ms(LORA_BANDWIDTH_KHZ, LORA_SPREADING_FACTOR,
+                                    LORA_CODING_RATE, LORA_PREAMBLE_LEN,
+                                    JCAPEX_PACKET_SIZE);
+    Serial.printf("[RF] RX armed, packet %dB airtime ~%.1fms\n",
+                  JCAPEX_PACKET_SIZE, at_ms);
+    Serial.println("RX ready. Commands: STATUS SIM SIM_OFF REBOOT");
 }
 
 void loop() {
-  // 1. Kick Hardware Watchdog
-  esp_task_wdt_reset();
+    heltec_loop();
+    feedLoopWDT();
 
-  // 2. Service USB Serial Commands (SIM, SIM_OFF, STATUS, REBOOT)
-  serviceSerialCLI();
+    serial_rx_service();
 
-  // 3. Service Incoming Radio Packets (Interrupt-driven flag)
-  if (packetReadyFlag) {
-    packetReadyFlag = false;
-
-    uint8_t rxBuffer[128];
-    int state = radio.readData(rxBuffer, sizeof(rxBuffer));
-    if (state == RADIOLIB_ERR_NONE) {
-      size_t packetLen = radio.getPacketLength();
-      processIncomingPacket(rxBuffer, packetLen);
-    } else {
-      badRadioReadCount++;
+    if (dio1_flag) {
+        handle_rx_event();
     }
 
-    // Always re-arm continuous receive
-    radio.startReceive();
-  }
+    // self-heal: never had a link and no radio activity for a long time
+    if (link_stats.rx_ok == 0 && (millis() - radio_init_ms) > RX_NOLINK_REINIT_MS) {
+        Serial.println("[RX] no link ever + no activity - re-init radio");
+        radio_reinit();
+        radio_arm_rx();
+    }
 
-  // 4. Test Simulation Mode generator (if enabled)
-  if (simulationMode) {
-    serviceSimulationEngine();
-  }
+    sim_tick();
 
-  uint32_t nowMs = millis();
+    static uint32_t last_hb = 0;
+    if (millis() - last_hb >= HEARTBEAT_INTERVAL_MS) {
+        last_hb = millis();
+        emit_heartbeat();
+    }
 
-  // 5. Emit 1 Hz Pit Gateway Heartbeat Line
-  if (nowMs - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS) {
-    lastHeartbeatMs = nowMs;
-    emitHeartbeatStatus();
-  }
+    if (millis() - oled_last_update >= OLED_UPDATE_INTERVAL_MS) {
+        oled_last_update = millis();
+        oled_draw();
+    }
 
-  // 6. Refresh OLED Pit Monitor (4 Hz / 250 ms)
-  if (nowMs - lastOledRefreshMs >= OLED_REFRESH_INTERVAL_MS) {
-    lastOledRefreshMs = nowMs;
-    updateOLED();
-  }
-
-  // 7. Periodic Radio Health Check (self-heal stale silicon state machine)
-  if (nowMs - lastRadioHealCheckMs >= RADIO_SELF_HEAL_MS) {
-    lastRadioHealCheckMs = nowMs;
-    checkRadioHealth();
-  }
+    delay(1);
 }

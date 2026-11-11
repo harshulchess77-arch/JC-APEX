@@ -471,6 +471,35 @@ class WeatherEngine:
                         "not a sensor feed. Verify visually before calls."}
 
     # ------------------------------------------------------- manual override -
+    def _fetch_manual_all(self, slugs: List[str]):
+        """One query for the latest manual override of EVERY venue
+        (replaces the per-venue N+1 SELECT). Results go into _manual_cache;
+        _fetch_manual() then only reads the cache."""
+        if not (self.supabase_url and self.supabase_key) or not slugs:
+            return
+        try:
+            from urllib.parse import quote
+            in_list = ",".join(quote(s, safe="") for s in slugs)
+            res = self._session.get(
+                f"{self.supabase_url}/rest/v1/weather_manual"
+                f"?venue_slug=in.({in_list})&order=created_at.desc&limit=500&select=*",
+                headers={"apikey": self.supabase_key,
+                         "Authorization": f"Bearer {self.supabase_key}"},
+                timeout=REQUEST_TIMEOUT)
+            if res.ok:
+                seen = set()
+                for row in res.json():
+                    slug = row.get("venue_slug")
+                    if slug in seen or slug not in slugs:
+                        continue
+                    seen.add(slug)
+                    row["_ts"] = self._parse_ts(row.get("created_at")) or time.time()
+                    self._manual_cache[slug] = row
+                for slug in slugs:
+                    self._manual_cache.setdefault(slug, None)
+        except (requests.RequestException, ValueError):
+            pass
+
     def _fetch_manual(self, venue: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         slug = venue["slug"]
         if slug in self._manual_cache and self._manual_cache[slug] is not None:
@@ -531,18 +560,21 @@ class WeatherEngine:
             inv[m] = 1.0 / (mae + 0.5) if mae is not None else 1.0
         total = sum(inv.values()) or 1.0
         self._weights[slug] = {m: round(v / total, 4) for m, v in inv.items()}
-        # persist hourly
+        # persist hourly — ONE bulk upsert for all models of this venue
+        # (was: one POST per model = N+1)
         if time.time() - self._last_weight_persist > WEIGHT_PERSIST_SECONDS \
                 and self.supabase_url and self.supabase_key:
             self._last_weight_persist = time.time()
+            rows = []
             for m, wt in self._weights[slug].items():
                 dq = self._err_history.get(f"{slug}|{m}")
-                payload = {
+                rows.append({
                     "venue_slug": slug, "model": m, "weight": wt,
                     "mae_7d": round(sum(dq) / len(dq), 3) if dq else None,
                     "samples": len(dq) if dq else 0,
                     "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
+                })
+            if rows:
                 try:
                     self._session.post(
                         f"{self.supabase_url}/rest/v1/weather_model_weights",
@@ -550,7 +582,7 @@ class WeatherEngine:
                                  "Authorization": f"Bearer {self.supabase_key}",
                                  "Content-Type": "application/json",
                                  "Prefer": "resolution=merge-duplicates"},
-                        json=payload, timeout=REQUEST_TIMEOUT)
+                        json=rows, timeout=REQUEST_TIMEOUT)
                 except requests.RequestException:
                     pass
 
@@ -680,7 +712,11 @@ class WeatherEngine:
         return out
 
     def refresh_all(self) -> Dict[str, Dict[str, Any]]:
-        return {v["slug"]: self.refresh_venue(v) for v in self.venues()}
+        # Pre-fetch all venues' latest manual overrides in ONE query
+        # (was: one SELECT per venue per cycle = N+1)
+        venue_list = self.venues()
+        self._fetch_manual_all([v["slug"] for v in venue_list])
+        return {v["slug"]: self.refresh_venue(v) for v in venue_list}
 
     # --------------------------------------------------------- supabase ------
     def persist(self, payloads: Dict[str, Dict[str, Any]]):
@@ -694,8 +730,11 @@ class WeatherEngine:
             "Content-Type": "application/json",
             "Prefer": "resolution=merge-duplicates,return=minimal",
         }
+        # Bulk upsert ALL venues in one request each (was: one POST per
+        # venue = N+1). Supabase accepts a JSON array for bulk upsert/insert.
+        current_rows, history_rows = [], []
         for slug, p in payloads.items():
-            row = {
+            current_rows.append({
                 "venue_slug": slug,
                 "payload": {k: v for k, v in p.items()
                             if k not in ("venue_slug", "age_seconds", "stale",
@@ -706,15 +745,9 @@ class WeatherEngine:
                 "age_seconds": p.get("age_seconds"),
                 "fetched_at": p.get("fetched_at"),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-            try:
-                self._session.post(
-                    f"{self.supabase_url}/rest/v1/weather_current",
-                    headers=headers, json=row, timeout=REQUEST_TIMEOUT)
-            except requests.RequestException:
-                pass
+            })
             if self._cycle % HISTORY_EVERY_CYCLES == 0:
-                hist = {
+                history_rows.append({
                     "venue_slug": slug,
                     "models": p.get("models", {}),
                     "consensus": p.get("consensus", {}),
@@ -723,11 +756,20 @@ class WeatherEngine:
                     "manual": p.get("manual_override"),
                     "rain_eta_min": (p.get("rain_call") or {}).get("eta_min"),
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                }
-                try:
-                    self._session.post(
-                        f"{self.supabase_url}/rest/v1/weather_history",
-                        headers={**headers, "Prefer": "return=minimal"},
-                        json=hist, timeout=REQUEST_TIMEOUT)
-                except requests.RequestException:
-                    pass
+                })
+
+        try:
+            if current_rows:
+                self._session.post(
+                    f"{self.supabase_url}/rest/v1/weather_current",
+                    headers=headers, json=current_rows, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException:
+            pass
+        try:
+            if history_rows:
+                self._session.post(
+                    f"{self.supabase_url}/rest/v1/weather_history",
+                    headers={**headers, "Prefer": "return=minimal"},
+                    json=history_rows, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException:
+            pass

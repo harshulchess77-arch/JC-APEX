@@ -1,19 +1,14 @@
 /**
  * ============================================================================
- * JC-APEX ELECTRATHON TELEMETRY SYSTEM — SHARED PROTOCOL & MATH ENGINE (v3.1)
+ * JC-APEX TELEMETRY — SHARED BINARY PROTOCOL & CALIBRATION MATH (v1.0-frozen)
  * ============================================================================
- * Repository : https://github.com/harshulchess77-arch/JC-APEX
- * Target MCUs: Heltec WiFi LoRa 32 (V3) [ESP32-S3 + Semtech SX1262]
- * Interface  : 915.0 MHz LoRa RF Binary Packet (Packed, Little-Endian)
- * ============================================================================
- * 
- * PACKET TIERS & AIRTIME (Semtech SX1262 Standard):
- * ----------------------------------------------------------------------------
- * 1. Compact Packet (v3.0): 40 BYTES -> Airtime = 82.2 ms at SF7 (Duty = 41.1% @ 5Hz)
- * 2. Full Traceability Packet (v3.1): 80 BYTES -> Airtime = 140.3 ms at SF7 (Duty = 42.1% @ 3Hz)
- * 
- * Both wire formats are auto-detected by receiver length and share the same
- * CRC16-CCITT algorithm and header magic ('J', 'C').
+ * Target MCUs : Heltec WiFi LoRa 32 (V3) [ESP32-S3 + Semtech SX1262]
+ * RF Link     : 905.2 MHz | BW 250 kHz | SF9 | CR 4/7 | Sync 0x12
+ * Packet      : 40 bytes, packed, little-endian (ESP32-S3 is little-endian;
+ *               the host tools assume LE as well)
+ *
+ * This header is shared by transmitter, receiver and the host-side g++ tests.
+ * It has NO Arduino or RadioLib dependencies so it compiles on the host.
  * ============================================================================
  */
 
@@ -31,505 +26,374 @@ extern "C" {
 #endif
 
 // ============================================================================
-// 1. PROTOCOL CONSTANTS & VERSIONS
+// 1. PROTOCOL CONSTANTS
 // ============================================================================
 
-#define JCAPEX_MAGIC_BYTE0          0x4A  // 'J'
-#define JCAPEX_MAGIC_BYTE1          0x43  // 'C'
-#define JCAPEX_PROTOCOL_VERSION     0x03  // v3.0 / v3.1
-#define JCAPEX_SAMPLING_CFG_VERSION 0x01  // Locked sampling schedule version
+#define JCAPEX_MAGIC0            0x4A   // 'J'
+#define JCAPEX_MAGIC1            0x43   // 'C'
+#define JCAPEX_PROTOCOL_VERSION  0x01   // frozen-hardware protocol v1
+#define JCAPEX_PACKET_SIZE       40
 
-#define JCAPEX_PACKET_COMPACT_SIZE  40    // 40 bytes (standard)
-#define JCAPEX_PACKET_TRACE_SIZE    80    // 80 bytes (traceability & race analytics)
+#define JCAPEX_CRC_INIT          0xFFFF
+#define JCAPEX_CRC_POLY          0x1021  // CRC16-CCITT
 
-#define JCAPEX_CRC_INIT             0xFFFF
-#define JCAPEX_CRC_POLY             0x1021 // CRC16-CCITT polynomial (X^16 + X^12 + X^5 + 1)
+#define JCAPEX_MAX_CAL_POINTS    8
 
-#define JCAPEX_MAX_CAL_POINTS       8
+// Calibration table format versions
+#define JCAPEX_CAL_TABLE_VERSION      0x01
+#define JCAPEX_CAL_SAMPLING_CFG_VER   0x01  // bump if ADC sampling changes
 
-// Status Flags Bitmask (uint16_t)
-#define JCAPEX_FLAG_GPS_VALID       (1u << 0)  // Valid 2D/3D fix within 5s freshness window
-#define JCAPEX_FLAG_VOLT_CLIPPED    (1u << 1)  // ADC reading > 2.90V (potential saturation)
-#define JCAPEX_FLAG_CURR_SATURATED  (1u << 2)  // Current exceeded sensor or clamp limit
-#define JCAPEX_FLAG_ZERO_VALID      (1u << 3)  // Current sensor zeroed against verified baseline
-#define JCAPEX_FLAG_HALL_VALID      (1u << 4)  // Hall sensor receiving clean pulses
-#define JCAPEX_FLAG_LOW_VOLTAGE     (1u << 5)  // Pack voltage below alarm threshold (<42.0V)
-#define JCAPEX_FLAG_REGEN_ACTIVE    (1u << 6)  // Current polarity is negative (regeneration)
-#define JCAPEX_FLAG_SENSOR_FAULT    (1u << 7)  // Generic sensor anomaly or disconnected divider
-#define JCAPEX_FLAG_SAFE_MODE       (1u << 8)  // Boot-loop protection active (Safe Mode)
-#define JCAPEX_FLAG_CAL_ACTIVE      (1u << 9)  // Multi-point calibration table active
-#define JCAPEX_FLAG_WHEEL_SLIP      (1u << 10) // Hall and GPS speed disagree beyond slip threshold
-#define JCAPEX_FLAG_SOC_DRIFT       (1u << 11) // Voltage-derived SoC and Coulomb counting diverge
+// Legacy voltage calibration (director baseline formula, kept as default):
+//   volts = raw_pack_volts * 1.083333 - 0.425
+// where raw_pack_volts = pin_volts * (820k + 47k) / 47k
+#define JCAPEX_LEGACY_SLOPE       1.083333f
+#define JCAPEX_LEGACY_OFFSET      0.425f
+#define JCAPEX_DIVIDER_RATIO      ((820000.0f + 47000.0f) / 47000.0f) // 18.4468085
+
+// ADC clipping: GPIO19 has no cap and ~44k source impedance; at 11 dB the
+// SX1262-less SAR ADC saturates near 3.1 V. Pin voltage above ~2.9 V means
+// the reading may already be compressed by the ADC nonlinearity/saturation.
+#define JCAPEX_CLIP_PIN_MV        2900
+
+// Status flag bits (uint8_t in packet, uint16_t in telemetry struct)
+#define JCAPEX_FLAG_GPS_VALID     (1u << 0)  // fresh fix (< 2 s) with enough sats
+#define JCAPEX_FLAG_GPS_STALE     (1u << 1)  // last known fix is old / degraded
+#define JCAPEX_FLAG_VOLT_CLIPPED  (1u << 2)  // pin voltage above clip threshold
+#define JCAPEX_FLAG_ADC_FAULT     (1u << 3)  // analogRead returned an error
+#define JCAPEX_FLAG_CALIBRATED    (1u << 4)  // multi-point cal table active
+#define JCAPEX_FLAG_LOW_VOLTAGE   (1u << 5)  // pack below low-voltage threshold
+#define JCAPEX_FLAG_SAFE_MODE     (1u << 6)  // boot-loop safe mode active
+#define JCAPEX_FLAG_SIM           (1u << 7)  // (receiver-side use) simulated data
 
 // ============================================================================
-// 2. MULTI-POINT CALIBRATION TABLE STRUCTS
+// 2. WIRE PACKET (40 BYTES, LITTLE-ENDIAN, PACKED)
+// ============================================================================
+//
+//  off  size  field
+//   0     2   magic 'J','C'
+//   2     1   version (0x01)
+//   3     2   seq            packet sequence (wraps at 65536)
+//   5     2   boot           transmitter boot counter (wraps at 65536)
+//   7     4   uptime_ms      transmitter millis()
+//  11     4   gps_utc        GPS UTC time HHMMSScc (0 if invalid)
+//  15     4   lat            latitude  * 1e7  (deg, int32)
+//  19     4   lng            longitude * 1e7  (deg, int32)
+//  23     2   speed          GPS ground speed * 100 (0.01 mph)
+//  25     1   fix_age        GPS fix age in 50 ms units (0..255 -> 12.75 s)
+//  26     1   hdop           GPS HDOP * 10    (0.1 units)
+//  27     1   sats           satellites used in fix
+//  28     2   volts          window-mean calibrated pack volts * 100 (0.01 V)
+//  30     2   vmin           window min pack volts * 100
+//  32     2   vmax           window max pack volts * 100
+//  34     2   raw_mv         raw mean pin millivolts (for post-race re-cal)
+//  36     1   cal_id         calibration table id/version in use
+//  37     1   flags          JCAPEX_FLAG_* bitmask
+//  38     2   crc16          CRC16-CCITT over bytes 0..37
+//
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t  magic[2];      // 0..1
+    uint8_t  version;       // 2
+    uint16_t seq;           // 3..4
+    uint16_t boot;          // 5..6
+    uint32_t uptime_ms;     // 7..10
+    uint32_t gps_utc;       // 11..14
+    int32_t  lat;           // 15..18
+    int32_t  lng;           // 19..22
+    uint16_t speed;         // 23..24  0.01 mph
+    uint8_t  fix_age;       // 25      50 ms units
+    uint8_t  hdop;          // 26      0.1 units
+    uint8_t  sats;          // 27
+    uint16_t volts;         // 28..29  0.01 V
+    uint16_t vmin;          // 30..31  0.01 V
+    uint16_t vmax;          // 32..33  0.01 V
+    uint16_t raw_mv;        // 34..35  pin millivolts
+    uint8_t  cal_id;        // 36
+    uint8_t  flags;         // 37
+    uint16_t crc16;         // 38..39
+} JCApexPacket;
+#pragma pack(pop)
+
+#if defined(__cplusplus)
+static_assert(sizeof(JCApexPacket) == JCAPEX_PACKET_SIZE,
+              "JCApexPacket must be exactly 40 bytes");
+#endif
+
+// ============================================================================
+// 3. CALIBRATION TABLE (stored in NVS on the TX, mirrored in host tools)
 // ============================================================================
 
 #pragma pack(push, 1)
 typedef struct {
-    float raw_mv;    // Measured pin/sensor millivolts
-    float true_val;  // True reference physical quantity (Volts or Amps)
+    uint16_t raw_mv;     // mean pin millivolts at this point
+    uint16_t true_v_x100;// true pack voltage * 100 (0.01 V)
 } JCApexCalPoint;
 
 typedef struct {
-    uint8_t        point_count;         // Number of valid points (2..8)
-    uint8_t        version;             // Table schema/calibration version
-    uint8_t        sampling_cfg_ver;    // Required sampling configuration version
-    uint8_t        reserved;
-    JCApexCalPoint points[JCAPEX_MAX_CAL_POINTS];
-    uint16_t       crc16;               // CRC16 over table bytes prior to crc16
+    uint8_t         count;            // valid points (>=2 to be usable)
+    uint8_t         table_version;    // JCAPEX_CAL_TABLE_VERSION
+    uint8_t         sampling_cfg_ver; // must equal JCAPEX_CAL_SAMPLING_CFG_VER
+    uint8_t         cal_id;           // id sent in every packet
+    JCApexCalPoint  points[JCAPEX_MAX_CAL_POINTS]; // sorted by raw_mv
+    uint16_t        crc16;            // CRC16 over all preceding bytes
 } JCApexCalTable;
-
-// ============================================================================
-// 3. PACKED WIRE FORMATS
-// ============================================================================
-
-// COMPACT PACKET (40 BYTES, LITTLE-ENDIAN)
-typedef struct {
-    uint8_t  magic[2];       // [0..1]   0x4A, 0x43 ('J', 'C')
-    uint8_t  version;        // [2]      Protocol version (0x03)
-    uint16_t seq;            // [3..4]   Packet sequence counter (0..65535)
-    uint16_t boot_count;     // [5..6]   Transmitter NVS boot/brownout counter
-    uint32_t uptime_ms;      // [7..10]  Transmitter millis() uptime
-    uint32_t gps_utc_time;   // [11..14] GPS UTC time as HHMMSScc (e.g. 14301550)
-    int32_t  lat;            // [15..18] Latitude in 1e-7 deg
-    int32_t  lng;            // [19..22] Longitude in 1e-7 deg
-    uint16_t gps_speed;      // [23..24] GPS Ground Speed in 0.01 mph
-    uint16_t hall_speed;     // [25..26] Hall Wheel Speed in 0.01 mph
-    uint16_t volts;          // [27..28] Pack Voltage in 0.01 V
-    int16_t  amps;           // [29..30] Pack Current in 0.01 A (signed)
-    uint16_t watts;          // [31..32] Electrical Power in 0.1 W
-    uint16_t wh;             // [33..34] Cumulative Energy in 0.1 Wh
-    uint8_t  sats;           // [35]     GPS Satellites tracked
-    uint8_t  hdop;           // [36]     GPS Horizontal Dilution of Precision in 0.1 units
-    uint8_t  status_flags;   // [37]     Status bitmask (low 8 bits)
-    uint16_t crc16;          // [38..39] CRC16-CCITT across bytes 0..37
-} JCApexCompactPacket;
-
-// FULL TRACEABILITY PACKET (80 BYTES, LITTLE-ENDIAN)
-typedef struct {
-    uint8_t  magic[2];       // [0..1]   0x4A, 0x43 ('J', 'C')
-    uint8_t  version;        // [2]      Protocol version (0x03)
-    uint16_t seq;            // [3..4]   Packet sequence counter
-    uint16_t boot_count;     // [5..6]   Transmitter NVS boot counter
-    uint32_t uptime_ms;      // [7..10]  Transmitter millis()
-    uint32_t t_start_us;     // [11..14] Sample window start microsecond timestamp
-    uint32_t t_end_us;       // [15..18] Sample window end microsecond timestamp
-    uint16_t raw_v_mv;       // [19..20] Raw mean battery pin millivolts
-    uint16_t raw_i_mv;       // [21..22] Raw mean current sensor pin millivolts
-    uint16_t sample_count;   // [23..24] High-rate ADC samples taken in this window
-    uint8_t  cal_version;    // [25]     Calibration table version ID
-    uint8_t  sampling_cfg;   // [26]     Sampling configuration version ID
-    uint16_t zero_offset_mv; // [27..28] Zero baseline offset in effect (pin mV)
-    int32_t  lat;            // [29..32] Latitude in 1e-7 deg
-    int32_t  lng;            // [33..36] Longitude in 1e-7 deg
-    uint16_t gps_speed;      // [37..38] GPS speed in 0.01 mph
-    uint16_t hall_speed;     // [39..40] Hall speed in 0.01 mph
-    uint16_t fused_speed;    // [41..42] Kalman/alpha-beta fused speed in 0.01 mph
-    uint8_t  speed_sigma;    // [43]     Speed uncertainty 1-sigma in 0.1 mph
-    uint16_t volts;          // [44..45] Calibrated pack voltage in 0.01 V
-    uint16_t v_min;          // [46..47] Minimum pack voltage in window (0.01 V)
-    uint16_t v_max;          // [48..49] Maximum pack voltage in window (0.01 V)
-    int16_t  amps;           // [50..51] Calibrated signed current in 0.01 A
-    int16_t  i_peak;         // [52..53] Peak transient current in window in 0.01 A
-    uint16_t i_rms;          // [54..55] Current RMS in window in 0.01 A
-    int16_t  watts;          // [56..57] Electrical power in 0.1 W
-    uint32_t wh_total;       // [58..61] Cumulative energy in 0.1 Wh (total, never delta)
-    uint32_t ah_total;       // [62..65] Cumulative charge in 0.001 Ah (total, never delta)
-    uint32_t odo_pulses;     // [66..69] Cumulative raw Hall wheel pulse counter
-    uint32_t odo_meters;     // [70..73] Cumulative distance in 0.1 meters
-    uint8_t  sats;           // [74]     GPS Satellites
-    uint8_t  hdop;           // [75]     GPS HDOP in 0.1 units
-    int8_t   temp_c;         // [76]     ESP32 internal die temperature in deg C
-    uint8_t  quality_score;  // [77]     Data Quality Score (0..100)
-    uint16_t status_flags;   // [78..79] Status flags bitmask (16 bits)
-    uint16_t crc16;          // [80..81] CRC16-CCITT across bytes 0..79
-} JCApexTracePacket;
 #pragma pack(pop)
 
-// Compile-time assertions of wire sizes
-#if defined(__cplusplus)
-static_assert(sizeof(JCApexCompactPacket) == JCAPEX_PACKET_COMPACT_SIZE, "Compact wire size must be 40 bytes");
-static_assert(sizeof(JCApexTracePacket) == 82, "Trace wire size must be 82 bytes");
-#endif
-
-// Backward compatibility alias:
-typedef JCApexCompactPacket JCApexPacket;
-#define JCAPEX_PACKET_SIZE  JCAPEX_PACKET_COMPACT_SIZE
-
 // ============================================================================
-// 4. UNIFIED ENGINEERING TELEMETRY DATA STRUCTURE
+// 4. DECODE RESULT CODES
 // ============================================================================
-
-typedef struct {
-    uint16_t seq;
-    uint16_t boot_count;
-    uint32_t uptime_ms;
-    uint32_t t_start_us;
-    uint32_t t_end_us;
-    uint32_t gps_utc_time;
-
-    // Raw trace fields
-    float    raw_v_mv;
-    float    raw_i_mv;
-    uint16_t sample_count;
-    uint8_t  cal_version;
-    uint8_t  sampling_cfg;
-    float    zero_offset_mv;
-
-    // Kinematics & Coordinates
-    double   lat;
-    double   lng;
-    float    gps_speed_mph;
-    float    hall_speed_mph;
-    float    fused_speed_mph;
-    float    speed_sigma_mph;
-
-    // Electricals
-    float    volts;
-    float    v_min;
-    float    v_max;
-    float    amps;
-    float    i_peak;
-    float    i_rms;
-    float    watts;
-
-    // Cumulative Accumulators (Strictly Totals, NEVER Deltas)
-    double   wh_total;
-    double   ah_total;
-    uint32_t odo_pulses;
-    double   odo_meters;
-    uint32_t energy_windows;
-
-    // Diagnostics & Health
-    float    soc_pct;
-    float    r_int_mohm;
-    uint8_t  sats;
-    float    hdop;
-    int8_t   temp_c;
-    uint8_t  quality_score;
-    uint16_t status_flags;
-
-    // Receiver RF Metrics
-    int16_t  rssi;
-    float    snr;
-} JCApexTelemetry;
 
 typedef enum {
-    JCAPEX_DECODE_OK              =  0,
-    JCAPEX_DECODE_ERR_NULL_BUF    = -1,
-    JCAPEX_DECODE_ERR_BAD_LEN     = -2,
-    JCAPEX_DECODE_ERR_BAD_MAGIC   = -3,
-    JCAPEX_DECODE_ERR_BAD_VERSION = -4,
-    JCAPEX_DECODE_ERR_BAD_CRC     = -5,
-} JCApexDecodeResult;
+    JCAPEX_OK              =  0,
+    JCAPEX_ERR_NULL        = -1,
+    JCAPEX_ERR_BAD_LEN     = -2,
+    JCAPEX_ERR_BAD_MAGIC   = -3,
+    JCAPEX_ERR_BAD_VERSION = -4,
+    JCAPEX_ERR_BAD_CRC     = -5,
+} JCApexResult;
+
+// Categorized reject reasons for receiver stats
+#define JCAPEX_REJECT_BAD_LEN     0
+#define JCAPEX_REJECT_BAD_MAGIC   1
+#define JCAPEX_REJECT_BAD_VERSION 2
+#define JCAPEX_REJECT_BAD_CRC     3
+#define JCAPEX_REJECT_COUNT       4
 
 // ============================================================================
-// 5. CRC16-CCITT UTILITIES
+// 5. CRC16-CCITT
 // ============================================================================
 
 static inline uint16_t jcapex_crc16_update(uint16_t crc, uint8_t byte) {
     crc ^= (uint16_t)byte << 8;
     for (uint8_t i = 0; i < 8; i++) {
-        if (crc & 0x8000) {
-            crc = (crc << 1) ^ JCAPEX_CRC_POLY;
-        } else {
-            crc = crc << 1;
-        }
+        crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ JCAPEX_CRC_POLY)
+                             : (uint16_t)(crc << 1);
     }
     return crc;
 }
 
-static inline uint16_t jcapex_compute_crc16(const uint8_t* data, size_t length) {
+static inline uint16_t jcapex_crc16(const uint8_t* data, size_t len) {
     uint16_t crc = JCAPEX_CRC_INIT;
-    for (size_t i = 0; i < length; i++) {
+    for (size_t i = 0; i < len; i++) {
         crc = jcapex_crc16_update(crc, data[i]);
     }
     return crc;
 }
 
 // ============================================================================
-// 6. PIECEWISE LINEAR CALIBRATION INTERPOLATION
+// 6. VOLTAGE MATH
 // ============================================================================
 
-/**
- * Validates calibration table CRC.
- */
-static inline bool jcapex_validate_cal_table(const JCApexCalTable* table) {
-    if (!table || table->point_count < 2 || table->point_count > JCAPEX_MAX_CAL_POINTS) {
-        return false;
-    }
-    if (table->sampling_cfg_ver != JCAPEX_SAMPLING_CFG_VERSION) {
-        return false;
-    }
-    size_t crc_payload = offsetof(JCApexCalTable, crc16);
-    uint16_t calc_crc = jcapex_compute_crc16((const uint8_t*)table, crc_payload);
-    return (calc_crc == table->crc16);
+/** Raw pin millivolts -> theoretical pack volts (no calibration). */
+static inline float jcapex_raw_to_pack_v(uint32_t raw_mv) {
+    return (float)raw_mv * (1.0f / 1000.0f) * JCAPEX_DIVIDER_RATIO;
+}
+
+/** Legacy director-baseline correction. */
+static inline float jcapex_legacy_calibrate(float pack_v) {
+    return pack_v * JCAPEX_LEGACY_SLOPE - JCAPEX_LEGACY_OFFSET;
+}
+
+// ============================================================================
+// 7. CALIBRATION TABLE HELPERS
+// ============================================================================
+
+static inline size_t jcapex_cal_crc_offset(void) {
+    return offsetof(JCApexCalTable, crc16);
+}
+
+static inline void jcapex_cal_seal(JCApexCalTable* t) {
+    t->crc16 = jcapex_crc16((const uint8_t*)t, jcapex_cal_crc_offset());
+}
+
+static inline bool jcapex_cal_valid(const JCApexCalTable* t) {
+    if (!t || t->count < 2 || t->count > JCAPEX_MAX_CAL_POINTS) return false;
+    if (t->table_version != JCAPEX_CAL_TABLE_VERSION) return false;
+    if (t->sampling_cfg_ver != JCAPEX_CAL_SAMPLING_CFG_VER) return false;
+    return jcapex_crc16((const uint8_t*)t, jcapex_cal_crc_offset()) == t->crc16;
 }
 
 /**
- * Piecewise linear interpolation and bounded extrapolation.
+ * Piecewise-linear interpolation over sorted cal points with slope-limited
+ * extrapolation at both ends. Returns volts. Caller must ensure table valid.
  */
-static inline float jcapex_interpolate_cal(const JCApexCalTable* table, float raw_mv, float default_slope) {
-    if (!table || !jcapex_validate_cal_table(table)) {
-        return raw_mv * default_slope;
+static inline float jcapex_cal_lookup(const JCApexCalTable* t, uint32_t raw_mv) {
+    if (!jcapex_cal_valid(t)) return -1.0f;
+
+    float x = (float)raw_mv;
+    uint8_t n = t->count;
+
+    if (x <= (float)t->points[0].raw_mv) {
+        float dx = (float)t->points[1].raw_mv - (float)t->points[0].raw_mv;
+        if (fabsf(dx) < 1e-3f) return t->points[0].true_v_x100 / 100.0f;
+        float slope = ((float)t->points[1].true_v_x100 - (float)t->points[0].true_v_x100) / dx;
+        return (t->points[0].true_v_x100 + slope * (x - (float)t->points[0].raw_mv)) / 100.0f;
     }
-
-    uint8_t n = table->point_count;
-
-    // Extrapolation below first point: use slope of first interval
-    if (raw_mv <= table->points[0].raw_mv) {
-        float dx = table->points[1].raw_mv - table->points[0].raw_mv;
-        if (fabsf(dx) < 1e-4f) return table->points[0].true_val;
-        float slope = (table->points[1].true_val - table->points[0].true_val) / dx;
-        return table->points[0].true_val + slope * (raw_mv - table->points[0].raw_mv);
+    if (x >= (float)t->points[n - 1].raw_mv) {
+        float dx = (float)t->points[n - 1].raw_mv - (float)t->points[n - 2].raw_mv;
+        if (fabsf(dx) < 1e-3f) return t->points[n - 1].true_v_x100 / 100.0f;
+        float slope = ((float)t->points[n - 1].true_v_x100 - (float)t->points[n - 2].true_v_x100) / dx;
+        return (t->points[n - 1].true_v_x100 + slope * (x - (float)t->points[n - 1].raw_mv)) / 100.0f;
     }
-
-    // Extrapolation above last point: use slope of last interval
-    if (raw_mv >= table->points[n - 1].raw_mv) {
-        float dx = table->points[n - 1].raw_mv - table->points[n - 2].raw_mv;
-        if (fabsf(dx) < 1e-4f) return table->points[n - 1].true_val;
-        float slope = (table->points[n - 1].true_val - table->points[n - 2].true_val) / dx;
-        return table->points[n - 1].true_val + slope * (raw_mv - table->points[n - 1].raw_mv);
-    }
-
-    // Interior piecewise interpolation
-    for (uint8_t i = 0; i < n - 1; i++) {
-        if (raw_mv >= table->points[i].raw_mv && raw_mv <= table->points[i + 1].raw_mv) {
-            float dx = table->points[i + 1].raw_mv - table->points[i].raw_mv;
-            if (fabsf(dx) < 1e-4f) return table->points[i].true_val;
-            float slope = (table->points[i + 1].true_val - table->points[i].true_val) / dx;
-            return table->points[i].true_val + slope * (raw_mv - table->points[i].raw_mv);
+    for (uint8_t i = 0; i + 1 < n; i++) {
+        float x0 = (float)t->points[i].raw_mv;
+        float x1 = (float)t->points[i + 1].raw_mv;
+        if (x >= x0 && x <= x1) {
+            float dx = x1 - x0;
+            if (fabsf(dx) < 1e-3f) return t->points[i].true_v_x100 / 100.0f;
+            float slope = ((float)t->points[i + 1].true_v_x100 - (float)t->points[i].true_v_x100) / dx;
+            return (t->points[i].true_v_x100 + slope * (x - x0)) / 100.0f;
         }
     }
-
-    return raw_mv * default_slope;
+    return -1.0f;
 }
 
 // ============================================================================
-// 7. ENCODE FUNCTIONS (COMPACT & TRACE)
+// 8. PACKET ENCODE / DECODE
 // ============================================================================
 
-static inline size_t jcapex_pack_compact(const JCApexTelemetry* telem, uint8_t* out_buffer, size_t max_len) {
-    if (!telem || !out_buffer || max_len < sizeof(JCApexCompactPacket)) {
+static inline void jcapex_pkt_fill_crc(JCApexPacket* p) {
+    p->crc16 = jcapex_crc16((const uint8_t*)p, offsetof(JCApexPacket, crc16));
+}
+
+/**
+ * Encode a packet. All float fields are pre-scaled by the caller into the
+ * integer wire fields of JCApexPacket. Returns JCAPEX_OK or error.
+ */
+static inline JCApexResult jcapex_encode(const JCApexPacket* in, uint8_t* out, size_t out_len) {
+    if (!in || !out) return JCAPEX_ERR_NULL;
+    if (out_len < sizeof(JCApexPacket)) return JCAPEX_ERR_BAD_LEN;
+    JCApexPacket p = *in;
+    p.magic[0] = JCAPEX_MAGIC0;
+    p.magic[1] = JCAPEX_MAGIC1;
+    p.version  = JCAPEX_PROTOCOL_VERSION;
+    jcapex_pkt_fill_crc(&p);
+    memcpy(out, &p, sizeof(p));
+    return JCAPEX_OK;
+}
+
+/**
+ * Validate + decode. Checks length, magic, version and CRC16.
+ * On success out fields are copied into a caller-provided JCApexPacket.
+ */
+static inline JCApexResult jcapex_decode(const uint8_t* buf, size_t len, JCApexPacket* out) {
+    if (!buf || !out) return JCAPEX_ERR_NULL;
+    if (len != sizeof(JCApexPacket)) return JCAPEX_ERR_BAD_LEN;
+    const JCApexPacket* p = (const JCApexPacket*)buf;
+    if (p->magic[0] != JCAPEX_MAGIC0 || p->magic[1] != JCAPEX_MAGIC1) {
+        return JCAPEX_ERR_BAD_MAGIC;
+    }
+    if (p->version != JCAPEX_PROTOCOL_VERSION) {
+        return JCAPEX_ERR_BAD_VERSION;
+    }
+    uint16_t crc = jcapex_crc16(buf, offsetof(JCApexPacket, crc16));
+    if (crc != p->crc16) {
+        return JCAPEX_ERR_BAD_CRC;
+    }
+    memcpy(out, p, sizeof(*out));
+    return JCAPEX_OK;
+}
+
+/** Map a decode error to a reject category index (0..3). */
+static inline int jcapex_reject_index(JCApexResult r) {
+    switch (r) {
+        case JCAPEX_ERR_BAD_LEN:     return JCAPEX_REJECT_BAD_LEN;
+        case JCAPEX_ERR_BAD_MAGIC:   return JCAPEX_REJECT_BAD_MAGIC;
+        case JCAPEX_ERR_BAD_VERSION: return JCAPEX_REJECT_BAD_VERSION;
+        case JCAPEX_ERR_BAD_CRC:     return JCAPEX_REJECT_BAD_CRC;
+        default:                     return JCAPEX_REJECT_BAD_LEN;
+    }
+}
+
+// ============================================================================
+// 9. SEQUENCE / LINK TRACKING (shared by RX firmware and host tests)
+// ============================================================================
+
+typedef struct {
+    uint16_t last_seq;       // last accepted sequence
+    uint16_t boot;           // last accepted boot counter
+    uint32_t rx_ok;          // good packets
+    uint32_t rx_bad;         // rejected packets
+    uint32_t rx_reboots;     // detected TX reboots (not counted as loss)
+    uint32_t gaps;           // total missing sequence numbers
+    uint32_t expected;       // seq numbers expected since first packet
+    bool     have_last;
+} JCApexLinkStats;
+
+static inline void jcapex_link_init(JCApexLinkStats* s) {
+    memset(s, 0, sizeof(*s));
+}
+
+/**
+ * Feed a successfully decoded packet. Returns number of newly detected gaps
+ * (missing seq numbers). Handles 16-bit wraparound. A change in boot_count
+ * resets the sequence baseline and is counted as a reboot, not loss.
+ */
+static inline uint32_t jcapex_link_feed(JCApexLinkStats* s, uint16_t seq, uint16_t boot) {
+    if (!s->have_last) {
+        s->have_last = true;
+        s->last_seq = seq;
+        s->boot = boot;
+        s->rx_ok = 1;
+        s->expected = 1;
         return 0;
     }
-
-    JCApexCompactPacket pkt;
-    memset(&pkt, 0, sizeof(pkt));
-
-    pkt.magic[0]     = JCAPEX_MAGIC_BYTE0;
-    pkt.magic[1]     = JCAPEX_MAGIC_BYTE1;
-    pkt.version      = JCAPEX_PROTOCOL_VERSION;
-    pkt.seq          = telem->seq;
-    pkt.boot_count   = telem->boot_count;
-    pkt.uptime_ms    = telem->uptime_ms;
-    pkt.gps_utc_time = telem->gps_utc_time;
-
-    double lat = (telem->lat < -90.0) ? -90.0 : ((telem->lat > 90.0) ? 90.0 : telem->lat);
-    pkt.lat = (int32_t)round(lat * 1e7);
-
-    double lng = (telem->lng < -180.0) ? -180.0 : ((telem->lng > 180.0) ? 180.0 : telem->lng);
-    pkt.lng = (int32_t)round(lng * 1e7);
-
-    float g_spd = (telem->gps_speed_mph < 0.0f) ? 0.0f : ((telem->gps_speed_mph > 655.35f) ? 655.35f : telem->gps_speed_mph);
-    pkt.gps_speed = (uint16_t)roundf(g_spd * 100.0f);
-
-    float h_spd = (telem->hall_speed_mph < 0.0f) ? 0.0f : ((telem->hall_speed_mph > 655.35f) ? 655.35f : telem->hall_speed_mph);
-    pkt.hall_speed = (uint16_t)roundf(h_spd * 100.0f);
-
-    float v = (telem->volts < 0.0f) ? 0.0f : ((telem->volts > 655.35f) ? 655.35f : telem->volts);
-    pkt.volts = (uint16_t)roundf(v * 100.0f);
-
-    float a = (telem->amps < -327.68f) ? -327.68f : ((telem->amps > 327.67f) ? 327.67f : telem->amps);
-    pkt.amps = (int16_t)roundf(a * 100.0f);
-
-    float w = (telem->watts < 0.0f) ? 0.0f : ((telem->watts > 6553.5f) ? 6553.5f : telem->watts);
-    pkt.watts = (uint16_t)roundf(w * 10.0f);
-
-    float energy = (float)((telem->wh_total < 0.0) ? 0.0 : ((telem->wh_total > 6553.5) ? 6553.5 : telem->wh_total));
-    pkt.wh = (uint16_t)roundf(energy * 10.0f);
-
-    pkt.sats = telem->sats;
-    float hd = (telem->hdop < 0.0f) ? 0.0f : ((telem->hdop > 25.5f) ? 25.5f : telem->hdop);
-    pkt.hdop = (uint8_t)roundf(hd * 10.0f);
-
-    pkt.status_flags = (uint8_t)(telem->status_flags & 0xFF);
-
-    size_t crc_payload_len = offsetof(JCApexCompactPacket, crc16);
-    pkt.crc16 = jcapex_compute_crc16((const uint8_t*)&pkt, crc_payload_len);
-
-    memcpy(out_buffer, &pkt, sizeof(pkt));
-    return sizeof(pkt);
-}
-
-static inline size_t jcapex_pack_trace(const JCApexTelemetry* telem, uint8_t* out_buffer, size_t max_len) {
-    if (!telem || !out_buffer || max_len < sizeof(JCApexTracePacket)) {
+    s->rx_ok++;
+    if (boot != s->boot) {
+        // TX rebooted: new boot epoch, sequence restarts. Not packet loss.
+        s->rx_reboots++;
+        s->boot = boot;
+        s->last_seq = seq;
+        s->expected++;
         return 0;
     }
-
-    JCApexTracePacket pkt;
-    memset(&pkt, 0, sizeof(pkt));
-
-    pkt.magic[0]       = JCAPEX_MAGIC_BYTE0;
-    pkt.magic[1]       = JCAPEX_MAGIC_BYTE1;
-    pkt.version        = JCAPEX_PROTOCOL_VERSION;
-    pkt.seq            = telem->seq;
-    pkt.boot_count     = telem->boot_count;
-    pkt.uptime_ms      = telem->uptime_ms;
-    pkt.t_start_us     = telem->t_start_us;
-    pkt.t_end_us       = telem->t_end_us;
-
-    pkt.raw_v_mv       = (uint16_t)roundf(telem->raw_v_mv);
-    pkt.raw_i_mv       = (uint16_t)roundf(telem->raw_i_mv);
-    pkt.sample_count   = telem->sample_count;
-    pkt.cal_version    = telem->cal_version;
-    pkt.sampling_cfg   = telem->sampling_cfg;
-    pkt.zero_offset_mv = (uint16_t)roundf(telem->zero_offset_mv);
-
-    double lat = (telem->lat < -90.0) ? -90.0 : ((telem->lat > 90.0) ? 90.0 : telem->lat);
-    pkt.lat = (int32_t)round(lat * 1e7);
-
-    double lng = (telem->lng < -180.0) ? -180.0 : ((telem->lng > 180.0) ? 180.0 : telem->lng);
-    pkt.lng = (int32_t)round(lng * 1e7);
-
-    pkt.gps_speed      = (uint16_t)roundf(telem->gps_speed_mph * 100.0f);
-    pkt.hall_speed     = (uint16_t)roundf(telem->hall_speed_mph * 100.0f);
-    pkt.fused_speed    = (uint16_t)roundf(telem->fused_speed_mph * 100.0f);
-    pkt.speed_sigma    = (uint8_t)roundf(telem->speed_sigma_mph * 10.0f);
-
-    pkt.volts          = (uint16_t)roundf(telem->volts * 100.0f);
-    pkt.v_min          = (uint16_t)roundf(telem->v_min * 100.0f);
-    pkt.v_max          = (uint16_t)roundf(telem->v_max * 100.0f);
-    pkt.amps           = (int16_t)roundf(telem->amps * 100.0f);
-    pkt.i_peak         = (int16_t)roundf(telem->i_peak * 100.0f);
-    pkt.i_rms          = (uint16_t)roundf(telem->i_rms * 100.0f);
-    pkt.watts          = (int16_t)roundf(telem->watts * 10.0f);
-
-    pkt.wh_total       = (uint32_t)round(telem->wh_total * 10.0);
-    pkt.ah_total       = (uint32_t)round(telem->ah_total * 1000.0);
-    pkt.odo_pulses     = telem->odo_pulses;
-    pkt.odo_meters     = (uint32_t)round(telem->odo_meters * 10.0);
-
-    pkt.sats           = telem->sats;
-    pkt.hdop           = (uint8_t)roundf(telem->hdop * 10.0f);
-    pkt.temp_c         = telem->temp_c;
-    pkt.quality_score  = telem->quality_score;
-    pkt.status_flags   = telem->status_flags;
-
-    size_t crc_payload_len = offsetof(JCApexTracePacket, crc16);
-    pkt.crc16 = jcapex_compute_crc16((const uint8_t*)&pkt, crc_payload_len);
-
-    memcpy(out_buffer, &pkt, sizeof(pkt));
-    return sizeof(pkt);
+    int32_t diff = (int32_t)((uint16_t)(seq - s->last_seq));
+    if (diff <= 0) {
+        // duplicate or out-of-order old packet: ignore for loss accounting
+        return 0;
+    }
+    uint32_t missing = (uint32_t)diff - 1;
+    s->gaps += missing;
+    s->expected += (uint32_t)diff;
+    s->last_seq = seq;
+    return missing;
 }
 
-// Default pack is compact for backwards compatibility with earlier tests:
-static inline size_t jcapex_pack(const JCApexTelemetry* telem, uint8_t* out_buffer, size_t max_len) {
-    return jcapex_pack_compact(telem, out_buffer, max_len);
+/** Packet loss percentage over the current link epoch stats. */
+static inline float jcapex_link_loss_pct(const JCApexLinkStats* s) {
+    if (s->expected == 0) return 0.0f;
+    return 100.0f * (float)s->gaps / (float)s->expected;
 }
 
 // ============================================================================
-// 8. UNIFIED DECODE FUNCTION (AUTO-DETECTS COMPACT VS TRACE BY LENGTH)
+// 10. LORA AIRTIME ESTIMATE (SX1262, explicit header, CRC on, no header CRC)
 // ============================================================================
 
-static inline JCApexDecodeResult jcapex_unpack(const uint8_t* buffer, size_t length, JCApexTelemetry* out_telem) {
-    if (!buffer || !out_telem) {
-        return JCAPEX_DECODE_ERR_NULL_BUF;
-    }
+/**
+ * Estimate time-on-air in milliseconds for a LoRa packet.
+ *   freq ignored for timing; bw in kHz, sf 7..12, cr denominator 5..8 (4/x),
+ *   preamble symbols, payload bytes, explicit header, CRC enabled.
+ * Semtech/SX1262 formula with DE=0 (DR>0 optimisation off for these rates).
+ */
+static inline float jcapex_airtime_ms(float bw_khz, uint8_t sf, uint8_t cr_den,
+                                      uint16_t preamble, uint16_t payload_len) {
+    float tsym_ms = (float)(1u << sf) / (bw_khz * 1000.0f) * 1000.0f; // ms
+    // payload symbols: 8 + max( ceil((8PL - 4SF + 28 + 16) / (4(SF-2DE))) * (CR+4), 0 )
+    int32_t num = 8 * (int32_t)payload_len - 4 * (int32_t)sf + 28 + 16;
+    int32_t den = 4 * ((int32_t)sf - 0); // DE = 0
+    int32_t per = (num + den - 1) / den; // ceil
+    if (per < 0) per = 0;
+    // CR field + 4 equals the denominator (4/5->5 ... 4/8->8)
+    float n_payload_sym = 8.0f + (float)per * (float)cr_den;
+    float t_preamble = ((float)preamble + 4.25f) * tsym_ms;
+    float t_payload  = n_payload_sym * tsym_ms;
+    return t_preamble + t_payload;
+}
 
-    if (length == sizeof(JCApexCompactPacket)) {
-        const JCApexCompactPacket* pkt = (const JCApexCompactPacket*)buffer;
-        if (pkt->magic[0] != JCAPEX_MAGIC_BYTE0 || pkt->magic[1] != JCAPEX_MAGIC_BYTE1) {
-            return JCAPEX_DECODE_ERR_BAD_MAGIC;
-        }
-        if (pkt->version != JCAPEX_PROTOCOL_VERSION) {
-            return JCAPEX_DECODE_ERR_BAD_VERSION;
-        }
-        size_t crc_len = offsetof(JCApexCompactPacket, crc16);
-        if (jcapex_compute_crc16(buffer, crc_len) != pkt->crc16) {
-            return JCAPEX_DECODE_ERR_BAD_CRC;
-        }
-
-        memset(out_telem, 0, sizeof(JCApexTelemetry));
-        out_telem->seq             = pkt->seq;
-        out_telem->boot_count      = pkt->boot_count;
-        out_telem->uptime_ms       = pkt->uptime_ms;
-        out_telem->gps_utc_time    = pkt->gps_utc_time;
-        out_telem->lat             = (double)pkt->lat / 1e7;
-        out_telem->lng             = (double)pkt->lng / 1e7;
-        out_telem->gps_speed_mph   = (float)pkt->gps_speed / 100.0f;
-        out_telem->hall_speed_mph  = (float)pkt->hall_speed / 100.0f;
-        out_telem->fused_speed_mph = out_telem->hall_speed_mph;
-        out_telem->volts           = (float)pkt->volts / 100.0f;
-        out_telem->v_min           = out_telem->volts;
-        out_telem->v_max           = out_telem->volts;
-        out_telem->amps            = (float)pkt->amps / 100.0f;
-        out_telem->i_peak          = out_telem->amps;
-        out_telem->i_rms           = fabsf(out_telem->amps);
-        out_telem->watts           = (float)pkt->watts / 10.0f;
-        out_telem->wh_total        = (double)pkt->wh / 10.0;
-        out_telem->sats            = pkt->sats;
-        out_telem->hdop            = (float)pkt->hdop / 10.0f;
-        out_telem->status_flags    = pkt->status_flags;
-        out_telem->quality_score   = 85;
-        return JCAPEX_DECODE_OK;
-
-    } else if (length == sizeof(JCApexTracePacket)) {
-        const JCApexTracePacket* pkt = (const JCApexTracePacket*)buffer;
-        if (pkt->magic[0] != JCAPEX_MAGIC_BYTE0 || pkt->magic[1] != JCAPEX_MAGIC_BYTE1) {
-            return JCAPEX_DECODE_ERR_BAD_MAGIC;
-        }
-        if (pkt->version != JCAPEX_PROTOCOL_VERSION) {
-            return JCAPEX_DECODE_ERR_BAD_VERSION;
-        }
-        size_t crc_len = offsetof(JCApexTracePacket, crc16);
-        if (jcapex_compute_crc16(buffer, crc_len) != pkt->crc16) {
-            return JCAPEX_DECODE_ERR_BAD_CRC;
-        }
-
-        memset(out_telem, 0, sizeof(JCApexTelemetry));
-        out_telem->seq             = pkt->seq;
-        out_telem->boot_count      = pkt->boot_count;
-        out_telem->uptime_ms       = pkt->uptime_ms;
-        out_telem->t_start_us      = pkt->t_start_us;
-        out_telem->t_end_us        = pkt->t_end_us;
-        out_telem->raw_v_mv        = (float)pkt->raw_v_mv;
-        out_telem->raw_i_mv        = (float)pkt->raw_i_mv;
-        out_telem->sample_count    = pkt->sample_count;
-        out_telem->cal_version     = pkt->cal_version;
-        out_telem->sampling_cfg    = pkt->sampling_cfg;
-        out_telem->zero_offset_mv  = (float)pkt->zero_offset_mv;
-
-        out_telem->lat             = (double)pkt->lat / 1e7;
-        out_telem->lng             = (double)pkt->lng / 1e7;
-        out_telem->gps_speed_mph   = (float)pkt->gps_speed / 100.0f;
-        out_telem->hall_speed_mph  = (float)pkt->hall_speed / 100.0f;
-        out_telem->fused_speed_mph = (float)pkt->fused_speed / 100.0f;
-        out_telem->speed_sigma_mph = (float)pkt->speed_sigma / 10.0f;
-
-        out_telem->volts           = (float)pkt->volts / 100.0f;
-        out_telem->v_min           = (float)pkt->v_min / 100.0f;
-        out_telem->v_max           = (float)pkt->v_max / 100.0f;
-        out_telem->amps            = (float)pkt->amps / 100.0f;
-        out_telem->i_peak          = (float)pkt->i_peak / 100.0f;
-        out_telem->i_rms           = (float)pkt->i_rms / 100.0f;
-        out_telem->watts           = (float)pkt->watts / 10.0f;
-
-        out_telem->wh_total        = (double)pkt->wh_total / 10.0;
-        out_telem->ah_total        = (double)pkt->ah_total / 1000.0;
-        out_telem->odo_pulses      = pkt->odo_pulses;
-        out_telem->odo_meters      = (double)pkt->odo_meters / 10.0;
-
-        out_telem->sats            = pkt->sats;
-        out_telem->hdop            = (float)pkt->hdop / 10.0f;
-        out_telem->temp_c          = pkt->temp_c;
-        out_telem->quality_score   = pkt->quality_score;
-        out_telem->status_flags    = pkt->status_flags;
-        return JCAPEX_DECODE_OK;
-    }
-
-    return JCAPEX_DECODE_ERR_BAD_LEN;
+/** Duty cycle percent for a packet sent every interval_ms. */
+static inline float jcapex_duty_pct(float airtime_ms, uint32_t interval_ms) {
+    if (interval_ms == 0) return 100.0f;
+    return 100.0f * airtime_ms / (float)interval_ms;
 }
 
 #ifdef __cplusplus

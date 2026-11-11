@@ -1,19 +1,28 @@
-# JC-APEX Fallback Firmware (Legacy v2.1 with Radio Init Patch)
+# JC-APEX Fallback Firmware (Director Baseline + Minimal Safe Fixes)
 
 > **TAG**: `fw-fallback-known-good`  
-> **PURPOSE**: Rapid emergency rollback build. Can be flashed to car or pit node in under 5 minutes if v3.0 firmware experiences unexpected runtime behavior.
+> **PURPOSE**: 5-minute emergency rollback. Flash this if the v3.0 firmware
+> misbehaves at the track. It is the director-approved baseline with ONLY
+> three safe, minimal fixes — same pins, same RF settings, same packet format.
 
-## What is in this directory?
-This is the **exact v2.1 legacy code** with **ONLY ONE SINGLE BUG FIX** applied:
-- In `setup()`, `state` is initialized to `-1` instead of `RADIOLIB_ERR_NONE` before the 5-attempt retry loop:
-  ```cpp
-  // FIXED: Initialize to -1 so loop condition executes!
-  int state = -1;
-  for (int attempt = 0; attempt < 5 && state != RADIOLIB_ERR_NONE; attempt++) {
-      state = radio.begin(LORA_FREQ, LORA_BW, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_TX_POWER, LORA_PREAMBLE);
-      ...
-  }
-  ```
+## Contents
+`firmware/fallback/transmitter/transmitter.ino` and
+`firmware/fallback/receiver/receiver.ino` are byte-for-byte copies of the
+baseline sketches in `firmware/baseline/` (tag `fw-director-baseline`) with
+these changes and nothing else:
+
+1. **TX — GPS RX buffer**: `GPSSerial.setRxBufferSize(2048)` before
+   `GPSSerial.begin(...)` so the 115200-baud NMEA stream is not lost while
+   the loop blocks on the 100 ms sampling burst and `radio.transmit()`.
+2. **TX — stale GPS fix**: `gps.location.isValid()` stays true after a fix
+   is lost, so validity now also requires `gps.location.age() < 2000` ms.
+   Old coordinates are no longer reported as a live fix.
+3. **RX — packet validation**: packets shorter than 10 or longer than 96
+   bytes are rejected before `sscanf` parsing.
+
+Known limitations retained on purpose (this is the safe fallback, not the
+race build): blocking sampling/transmit, no watchdog, no sequence numbers,
+legacy voltage fudge `V*1.083333 - 0.425`, CSV `DATA,...` serial line.
 
 ## Emergency Flash Procedure (Under 5 Minutes)
 If a field emergency requires reverting to fallback:
@@ -32,4 +41,3 @@ If a field emergency requires reverting to fallback:
    - Press and release **RST**
    - Release **PRG/BOOT**
    - Run flash command again.
-

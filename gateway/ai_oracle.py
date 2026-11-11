@@ -491,6 +491,39 @@ class AIOracle:
 
         return recommendations
 
+    def _recommendation_payload(self, recommendation: AIRecommendation) -> dict:
+        return {
+            "id": recommendation.id,
+            "category": recommendation.category,
+            "priority": recommendation.priority,
+            "message": recommendation.message,
+            "actionable": recommendation.actionable,
+            "target_value": recommendation.target_value,
+            "confidence": recommendation.confidence,
+            "context": json.dumps(recommendation.context),
+            "created_at": datetime.fromtimestamp(recommendation.timestamp, tz=timezone.utc).isoformat(),
+        }
+
+    def log_recommendations_to_supabase(self, recommendations) -> int:
+        """Batch-insert a whole frame's recommendations in ONE request
+        (was: one POST per recommendation = N+1)."""
+        if not self.supabase_url or not self.supabase_key or not recommendations:
+            return 0
+        try:
+            endpoint = f"{self.supabase_url}/rest/v1/{self.table_name}"
+            headers = {
+                "apikey": self.supabase_key,
+                "Authorization": f"Bearer {self.supabase_key}",
+                "Content-Type": "application/json",
+                "Prefer": "return=minimal",
+            }
+            payload = [self._recommendation_payload(r) for r in recommendations]
+            response = requests.post(endpoint, headers=headers, json=payload, timeout=2.0)
+            return len(payload) if response.status_code in [200, 201] else 0
+        except Exception as e:
+            print(f"[AI ORACLE] Failed to batch-log recommendations: {e}")
+            return 0
+
     def log_recommendation_to_supabase(self, recommendation: AIRecommendation) -> bool:
         """Log recommendation to Supabase"""
         if not self.supabase_url or not self.supabase_key:

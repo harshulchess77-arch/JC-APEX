@@ -476,7 +476,7 @@ BEGIN
   WHERE tl.session_id = session_id_param
   GROUP BY tl.session_id;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = public;
 
 -- ============================================================================
 -- STEP 13: SEED DATA (Initial race flags and configuration)
