@@ -98,3 +98,4 @@ Both sketches are designed to be reconfigured in seconds in `config.h`:
    #define LORA_SPREADING_FACTOR   8     // Must match transmitter
    ```
 3. Re-flash both boards.
+

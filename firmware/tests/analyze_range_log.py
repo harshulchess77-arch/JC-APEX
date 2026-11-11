@@ -149,3 +149,4 @@ if __name__ == "__main__":
     frames, heartbeats = parse_serial_log(args.logfile)
     if frames:
         analyze_telemetry_capture(frames)
+

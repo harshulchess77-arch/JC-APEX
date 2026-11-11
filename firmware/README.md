@@ -166,3 +166,4 @@ Both nodes support live configuration via USB Serial at **115200 baud** (Newline
 | `SIM` | `SIM` | Enables test simulation mode (emits 5 Hz synthetic race telemetry for bench testing). |
 | `SIM_OFF` | `SIM_OFF` | Disables simulation mode, returning to live LoRa receiver. |
 | `REBOOT` | `REBOOT` | Software reboot of the receiver MCU. |
+

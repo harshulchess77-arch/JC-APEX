@@ -63,3 +63,4 @@
 #define RADIO_SELF_HEAL_MS      15000UL // Re-arm radio if no interrupts for 15 seconds
 
 #endif // JCAPEX_RX_CONFIG_H
+

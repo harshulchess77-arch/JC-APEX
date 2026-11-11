@@ -12,3 +12,4 @@ test_protocol: test_protocol.cpp ../common/jcapex_protocol.h
 
 clean:
 	rm -f test_protocol test_protocol.exe *.o *.obj
+

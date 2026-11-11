@@ -19,3 +19,4 @@ COMMENT ON COLUMN public.telemetry_logs.seq IS 'Transmitter sequence number';
 COMMENT ON COLUMN public.telemetry_logs.boot IS 'Transmitter boot/brownout counter';
 COMMENT ON COLUMN public.telemetry_logs.flags IS 'v3.0 status bitmask (GPS valid, clipping, zero, etc.)';
 COMMENT ON COLUMN public.telemetry_logs.loss_pct IS 'Packet loss percentage calculated by receiver';
+

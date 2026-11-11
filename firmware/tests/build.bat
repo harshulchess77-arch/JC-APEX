@@ -22,3 +22,4 @@ if %ERRORLEVEL% == 0 (
 
 echo Error: Neither cl.exe nor g++ found in PATH.
 exit /b 1
+

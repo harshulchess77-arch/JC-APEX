@@ -14,3 +14,4 @@ This directory preserves the original reference firmware files for historical an
 6. **No RX frame validation / link heartbeat**: Incomplete checksumming, no frame loss metrics, no link timeout heartbeat.
 7. **TX flag race condition & OLED blocking**: `loraTxDoneFlag` started true, no TX timeout watchdog, OLED I2C at 100 kHz blocked loop for ~90 ms.
 8. **ADC2 WiFi pin conflict potential**: Pack voltage read on GPIO 19 (ADC2).
+

@@ -114,3 +114,4 @@
 #define NVS_NAMESPACE_CAL         "jcapex_tx"
 
 #endif // JCAPEX_TX_CONFIG_H
+

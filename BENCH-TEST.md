@@ -197,3 +197,4 @@
    SIM_OFF
    ```
 6. **Pass Criteria**: Gateway and Web UI fully functional without physical vehicle.
+
