@@ -137,3 +137,4 @@ if __name__ == "__main__":
     pairs = load_pairs(args.file)
     if pairs:
         fit_models(pairs)
+

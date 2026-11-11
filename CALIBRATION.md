@@ -153,3 +153,4 @@ python gateway/reprocess_telemetry.py \
 ```
 
 The script re-evaluates piecewise linear curves, executes double-precision trapezoidal energy integration, computes clipping bounds, and outputs corrected physical CSVs.
+
