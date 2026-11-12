@@ -34,8 +34,9 @@ export default function WeatherStrip() {
 
   const w = weather;
   const riskLevel = getWeatherRiskLevel();
-  const riskColor = { CRITICAL: '#FF1E42', HIGH: '#FFB300', MODERATE: '#FFA500', OPTIMAL: '#10B981' }[riskLevel];
-  const gripColor = w.gripCoefficient > 0.85 ? '#10B981' : w.gripCoefficient > 0.7 ? '#FFB300' : '#FF1E42';
+  const riskColor = { CRITICAL: '#FF1E42', HIGH: '#FFB300', MODERATE: '#FFA500', OPTIMAL: '#10B981', 'NO DATA': '#666' }[riskLevel];
+  const gripColor = w.gripCoefficient == null ? '#666'
+    : w.gripCoefficient > 0.85 ? '#10B981' : w.gripCoefficient > 0.7 ? '#FFB300' : '#FF1E42';
   const ageColor = w.offline ? '#FF1E42' : w.stale ? '#FFB300' : '#10B981';
   const rainConf = w.rainCall?.confidence || 'LOW';
   const wc = windComponents(w.windSpeed, w.windDirection, venue?.heading_deg);
@@ -75,18 +76,21 @@ export default function WeatherStrip() {
           </div>
         ) : (
           <>
-            {cell('AIR', `${t(w.ambientTemp)}${tempUnit}`, riskColor)}
-            {cell('TRACK', `${t(w.trackTemp)}${tempUnit}${w.trackTempSource === 'manual_ir' ? ' IR' : ' est'}`,
+            {cell('AIR', w.ambientTemp == null ? '—' : `${t(w.ambientTemp)}${tempUnit}`, riskColor)}
+            {cell('TRACK', w.trackTemp == null ? '—'
+                  : `${t(w.trackTemp)}${tempUnit}${w.trackTempSource === 'manual_ir' ? ' IR' : ' est'}`,
                   w.trackTempSource === 'manual_ir' ? '#FFD166' : riskColor)}
-            {cell('FEELS', `${t(w.feelsLikeC)}${tempUnit}`, '#9aa4b8')}
-            {cell('RAIN 60m', w.rainCall?.next_60min == null ? `${Math.round(w.rainProbability)}%`
-                  : w.rainCall.next_60min ? 'YES' : 'no',
+            {cell('FEELS', w.feelsLikeC == null ? '—' : `${t(w.feelsLikeC)}${tempUnit}`, '#9aa4b8')}
+            {cell('RAIN 60m', w.rainProbability == null ? '—'
+                  : w.rainCall?.next_60min != null
+                    ? (w.rainCall.next_60min ? 'YES' : 'no')
+                    : `${Math.round(w.rainProbability)}%`,
                   w.rainCall?.next_60min ? '#FF1E42' : '#10B981')}
             {cell('WIND', `${wspd(w.windSpeed)} ${windUnit} ${dirText(w.windDirection)}`, '#9aa4b8')}
             {cell('GUST', `${wspd(w.windGust)} ${windUnit}`, '#9aa4b8')}
-            {cell('HUMID', `${Math.round(w.humidity)}%`, '#9aa4b8')}
-            {cell('DEWPT', `${t(w.dewPointC)}${tempUnit}`, '#9aa4b8')}
-            {cell('GRIP', `${Math.round(w.gripCoefficient * 100)}%`, gripColor)}
+            {cell('HUMID', w.humidity == null ? '—' : `${Math.round(w.humidity)}%`, '#9aa4b8')}
+            {cell('DEWPT', w.dewPointC == null ? '—' : `${t(w.dewPointC)}${tempUnit}`, '#9aa4b8')}
+            {cell('GRIP', w.gripCoefficient == null ? '—' : `${Math.round(w.gripCoefficient * 100)}%`, gripColor)}
             {cell('RISK', riskLevel, riskColor)}
           </>
         )}
@@ -98,7 +102,19 @@ export default function WeatherStrip() {
               MANUAL {w.manualOverride.expires_in_min}m
             </span>
           )}
-          {(w.alerts?.length > 0) && (
+          {w.alertsMeta?.status === 'unavailable' && (
+            <span className="px-1.5 py-0.5 rounded border border-[#FFB300]/50 bg-[#FFB300]/15 text-[#FFB300] tracking-wider"
+              title="NWS alert feed unreachable — alert status UNKNOWN, not clear">
+              ALERTS ?
+            </span>
+          )}
+          {w.alertsMeta?.status === 'stale' && (
+            <span className="px-1.5 py-0.5 rounded border border-[#FFB300]/40 bg-[#FFB300]/10 text-[#FFB300] tracking-wider"
+              title={`Showing last-good alerts, age ${ageLabel(w.alertsMeta.age_seconds)}`}>
+              ALERTS STALE
+            </span>
+          )}
+          {(w.alerts?.length > 0) && w.alertsMeta?.status !== 'unavailable' && (
             <span className="px-1.5 py-0.5 rounded border border-[#FFB300]/40 bg-[#FFB300]/10 text-[#FFB300] tracking-wider flex items-center gap-1">
               <AlertTriangle className="w-2.5 h-2.5" />{w.alerts.length} NWS
             </span>
@@ -203,11 +219,21 @@ export default function WeatherStrip() {
             <div className="text-[8px] font-mono text-white/30 tracking-widest uppercase mb-1.5 flex items-center gap-1">
               <AlertTriangle className="w-3 h-3" /> Alerts & Radar
             </div>
-            {w.alerts?.length ? w.alerts.slice(0, 3).map((a, i) => (
-              <div key={i} className="text-[9px] font-mono text-[#FFB300] truncate" title={a.headline}>
-                {a.event}{a.expires ? ` → ${new Date(a.expires).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
-              </div>
-            )) : <div className="text-[9px] font-mono text-[#10B981]">no active NWS alerts</div>}
+            <div className="text-[9px] font-mono mt-1.5">
+              {w.alertsMeta?.status === 'unavailable' && !w.alerts?.length && (
+                <span className="text-[#FFB300]">alert status UNKNOWN (NWS unreachable)</span>
+              )}
+              {w.alertsMeta?.status === 'stale' && (
+                <span className="text-[#FFB300]">stale alerts (age {ageLabel(w.alertsMeta.age_seconds)})</span>
+              )}
+              {w.alerts?.length ? w.alerts.slice(0, 3).map((a, i) => (
+                <div key={i} className="text-[9px] font-mono text-[#FFB300] truncate" title={a.headline}>
+                  {a.event}{a.expires ? ` → ${new Date(a.expires).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                </div>
+              )) : (w.alertsMeta?.status === 'ok' || w.alertsMeta?.status === 'none') && (
+                <span className="text-[#10B981]">no active NWS alerts</span>
+              )}
+            </div>
             {w.lightning && (
               <div className="text-[9px] font-mono mt-1" style={{ color: ['LOW'].includes(w.lightning.level) ? '#10B981' : '#FF1E42' }}>
                 lightning(proxy): {w.lightning.level}

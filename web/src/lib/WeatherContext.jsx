@@ -120,34 +120,37 @@ export function WeatherProvider({ children }) {
   const stale = meta.stale ?? (ageSeconds != null && ageSeconds > 120);
   const offline = meta.offline ?? (ageSeconds != null && ageSeconds > 300) ?? !fetchedAt;
 
+  // Never fabricate weather values: missing data stays null and renders
+  // as "--" with an age/source badge. gripCoefficient is computed below
+  // only when real inputs exist.
   const weather = {
     // legacy shape consumed by useAIOracle / AIOraclePanel
-    ambientTemp: cons.temp_c ?? 25.0,
-    trackTemp: cons.track_temp_est_c ?? cons.temp_c ?? 25.0,
-    trackTempSource: cons.track_temp_source || 'estimate',
+    ambientTemp: cons.temp_c ?? null,
+    trackTemp: cons.track_temp_est_c ?? cons.temp_c ?? null,
+    trackTempSource: cons.track_temp_source || null,
     trackTempRange: cons.track_temp_range_c || null,
     trackState: cons.track_state || null,
-    rainProbability: (raw.rain_call?.next_60min != null
-      ? (raw.rain_call.next_60min ? 65 : (cons.rain_prob_pct ?? 15))
-      : (cons.rain_prob_pct ?? 15)),
-    rainfallIntensity: cons.precip_mm ?? 0,
-    windSpeed: cons.wind_kmh ?? 8.5,
+    rainProbability: cons.rain_prob_60_pct ?? cons.rain_prob_pct ?? null,
+    rainfallIntensity: cons.precip_mm ?? null,
+    windSpeed: cons.wind_kmh ?? null,
     windGust: cons.wind_gust_kmh ?? null,
-    windDirection: cons.wind_dir_deg ?? 0,
+    windDirection: cons.wind_dir_deg ?? null,
     pressureHpa: cons.pressure_hpa ?? null,
     dewPointC: cons.dewpoint_c ?? null,
     feelsLikeC: cons.apparent_c ?? null,
-    humidity: cons.rh_pct ?? 65,
-    cloudCover: cons.cloud_pct ?? 30,
+    humidity: cons.rh_pct ?? null,
+    cloudCover: cons.cloud_pct ?? null,
     visibilityM: cons.visibility_m ?? null,
-    gripCoefficient: 1.0, // computed below via helper at call time
+    gripCoefficient: null, // computed below via helper at call time
     cape: cons.cape ?? null,
     liftedIndex: cons.lifted_index ?? null,
     // engine extras
     rainCall: raw.rain_call || null,
+    rainVotes: cons.rain_votes || null,
     hourlyRainProb: raw.hourly_rain_prob || null,
     confidence: raw.confidence || {},
     alerts: raw.alerts || [],
+    alertsMeta: raw.alerts_meta || null,
     lightning: raw.lightning || null,
     radar: raw.radar || null,
     obs: raw.obs || null,
@@ -155,7 +158,7 @@ export function WeatherProvider({ children }) {
     modelWeights: raw.model_weights || {},
     models: raw.models || {},
     source: meta.source || raw.source || 'none',
-    lastUpdated: fetchedAt ? new Date(fetchedAt).getTime() : Date.now(),
+    lastUpdated: fetchedAt ? new Date(fetchedAt).getTime() : null,
     ageSeconds,
     stale: Boolean(stale),
     offline: Boolean(offline),
@@ -164,12 +167,18 @@ export function WeatherProvider({ children }) {
   const updateWeather = useCallback(() => setRefreshTick(t => t + 1), []);
 
   const calculateGripCoefficient = useCallback((trackTemp, rainProb, humidity) => {
+    // Insufficient data -> null (UI shows "--"), never a fake 1.0/100%.
+    if (rainProb == null && trackTemp == null) return null;
     let grip = 1.0;
-    if (rainProb > 60) grip -= 0.35;
-    else if (rainProb > 30) grip -= 0.15;
-    if (trackTemp < 20) grip -= 0.1;
-    else if (trackTemp > 45) grip -= 0.05;
-    if (humidity > 80) grip -= 0.05;
+    if (rainProb != null) {
+      if (rainProb > 60) grip -= 0.35;
+      else if (rainProb > 30) grip -= 0.15;
+    }
+    if (trackTemp != null) {
+      if (trackTemp < 20) grip -= 0.1;
+      else if (trackTemp > 45) grip -= 0.05;
+    }
+    if (humidity != null && humidity > 80) grip -= 0.05;
     return Math.max(0.4, Math.min(1.0, grip));
   }, []);
 
@@ -178,20 +187,29 @@ export function WeatherProvider({ children }) {
     weather.trackTemp, weather.rainProbability, weather.humidity);
 
   const getWeatherRiskLevel = useCallback(() => {
-    const { rainProbability, trackTemp, windSpeed } = weather;
-    if (rainProbability > 70 || trackTemp > 50 || windSpeed > 25) return 'CRITICAL';
-    if (rainProbability > 40 || trackTemp > 45 || windSpeed > 18) return 'HIGH';
-    if (rainProbability > 20 || trackTemp > 40 || windSpeed > 12) return 'MODERATE';
+    const { rainProbability, trackTemp, windSpeed, offline } = weather;
+    if (offline) return 'NO DATA';
+    const hasData = [rainProbability, trackTemp, windSpeed]
+      .some(v => v != null);
+    if (!hasData) return 'NO DATA';
+    if ((rainProbability ?? 0) > 70 || (trackTemp ?? 0) > 50 || (windSpeed ?? 0) > 25) return 'CRITICAL';
+    if ((rainProbability ?? 0) > 40 || (trackTemp ?? 0) > 45 || (windSpeed ?? 0) > 18) return 'HIGH';
+    if ((rainProbability ?? 0) > 20 || (trackTemp ?? 0) > 40 || (windSpeed ?? 0) > 12) return 'MODERATE';
     return 'OPTIMAL';
   }, [weather]);
 
   const getEnergyAdjustmentFactor = useCallback(() => {
     const { ambientTemp, trackTemp, gripCoefficient } = weather;
+    if (ambientTemp == null && trackTemp == null && gripCoefficient == null) {
+      return 1.0; // neutral only when literally no weather data exists
+    }
     let factor = 1.0;
-    if (ambientTemp > 35) factor += 0.15;
-    else if (ambientTemp < 15) factor += 0.1;
-    if (trackTemp > 45) factor += 0.1;
-    if (gripCoefficient < 0.7) factor += 0.2;
+    if (ambientTemp != null) {
+      if (ambientTemp > 35) factor += 0.15;
+      else if (ambientTemp < 15) factor += 0.1;
+    }
+    if (trackTemp != null && trackTemp > 45) factor += 0.1;
+    if (gripCoefficient != null && gripCoefficient < 0.7) factor += 0.2;
     return Math.min(1.5, Math.max(0.8, factor));
   }, [weather]);
 

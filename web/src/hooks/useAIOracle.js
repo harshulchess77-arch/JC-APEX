@@ -217,19 +217,23 @@ export function useAIOracle(role = 'pit') {
 
     let throttle = 1.0;
 
-    // Rain penalty
-    if (rainProbability > 60) throttle *= 0.75;
-    else if (rainProbability > 30) throttle *= 0.85;
+    // Null-safe: missing weather data contributes no penalty (never NaN).
+    if (rainProbability != null) {
+      if (rainProbability > 60) throttle *= 0.75;
+      else if (rainProbability > 30) throttle *= 0.85;
+    }
 
     // Grip penalty
-    throttle *= gripCoefficient;
+    if (gripCoefficient != null) throttle *= gripCoefficient;
 
     // Temperature penalty
-    if (trackTemp > 45) throttle *= 0.90;
-    else if (trackTemp < 20) throttle *= 0.92;
+    if (trackTemp != null) {
+      if (trackTemp > 45) throttle *= 0.90;
+      else if (trackTemp < 20) throttle *= 0.92;
+    }
 
     // Wind penalty
-    if (windSpeed > 20) throttle *= 0.95;
+    if (windSpeed != null && windSpeed > 20) throttle *= 0.95;
 
     return Math.max(0.5, Math.min(1.0, throttle));
   }, [weather]);

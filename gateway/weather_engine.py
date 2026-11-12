@@ -34,11 +34,14 @@ TODO(verify): exact Open-Meteo model IDs against
 import os
 import time
 import math
+import logging
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import requests
+
+log = logging.getLogger("weather_engine")
 
 # ------------------------------------------------------------------ config ---
 OPEN_METEO = os.getenv("WEATHER_API_BASE", "https://api.open-meteo.com/v1/forecast")
@@ -55,13 +58,15 @@ NWS_TIMEOUT = 8
 HISTORY_EVERY_CYCLES = 5          # write weather_history every ~5 min
 WEIGHT_PERSIST_SECONDS = 3600
 
-# TODO(verify): model IDs per https://open-meteo.com/en/docs forecast-api-multi-model
+# Verified live 2026-11: gfs_hrrr and ncep_nbm_conus return 200;
+# "hrrr_conus" returns HTTP 400 (invalid model ID — do NOT re-add).
 MODELS = [
-    "hrrr_conus",        # NOAA HRRR - may not exist on Open-Meteo; skipped if 400
-    "gfs_seamless",      # NOAA GFS
-    "icon_seamless",     # DWD ICON
-    "ecmwf_ifs025",      # ECMWF IFS
-    "gem_seamless",      # Canada GEM
+    "gfs_hrrr",           # NOAA HRRR (highest-res US model) via Open-Meteo
+    "ncep_nbm_conus",     # NOAA NBM - source of precipitation probability
+    "gfs_seamless",       # NOAA GFS
+    "icon_seamless",      # DWD ICON
+    "ecmwf_ifs025",       # ECMWF IFS
+    "gem_seamless",       # Canada GEM
 ]
 
 CURRENT_VARS = [
@@ -77,6 +82,8 @@ FALLBACK_VENUES = {
     "road_atlanta": {
         "slug": "road_atlanta", "name": "Michelin Raceway Road Atlanta",
         "lat": 34.149, "lon": -83.818, "elevation_m": 300.0,
+        # TODO(crew): set real track heading_deg (direction of travel on the
+        # front straight, deg TRUE) — enables head/crosswind readouts.
         "heading_deg": None, "timezone": "America/New_York",
         "radar_sites": ["KFFC"], "obs_stations": [],
         "notes": "Pop-up convective storms; weight HRRR/radar heavily.",
@@ -84,6 +91,7 @@ FALLBACK_VENUES = {
     "jekyll_island": {
         "slug": "jekyll_island", "name": "Jekyll Island",
         "lat": 31.07, "lon": -81.42, "elevation_m": 5.0,
+        # TODO(crew): set real track heading_deg for Jekyll Island.
         "heading_deg": None, "timezone": "America/New_York",
         "radar_sites": ["KJAX", "KCLX"], "obs_stations": [],
         "notes": "Coastal fog, sea-breeze shifts, high humidity.",
@@ -131,12 +139,14 @@ class WeatherEngine:
         self._next_attempt: Dict[str, float] = {}
         self._backoff: Dict[str, float] = {}
         self._obs_cache: Dict[str, Dict[str, Any]] = {}
-        self._alerts_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._alerts_cache: Dict[str, Dict[str, Any]] = {}
+        self._alerts_cache_ts: Dict[str, float] = {}
+        self._stations_cache: Dict[str, Dict[str, Any]] = {}
         self._manual_cache: Dict[str, Optional[Dict[str, Any]]] = {}
         self._weights: Dict[str, Dict[str, float]] = {}   # slug -> model -> w
         self._err_history: Dict[str, deque] = {}          # "slug|model" -> deque[abs_err]
         self._cycle = 0
-        self._last_weight_persist = 0.0
+        self._last_weight_persist: Dict[str, float] = {}
         self._last_good: Dict[str, Dict[str, Any]] = {}
         self._venues_loaded = False
 
@@ -176,7 +186,37 @@ class WeatherEngine:
         return out
 
     # ------------------------------------------------------ model fetching ---
-    def _fetch_model(self, venue: Dict[str, Any], model: str) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _hourly_start_index(times: List[str], tz_name: Optional[str],
+                            now_utc: datetime) -> int:
+        """Index of the first hourly slot at/after the current venue-local
+        hour. Open-Meteo hourly arrays start at 00:00 LOCAL TODAY, so raw
+        slicing reads the wrong hours after midday. DST-safe: we compare
+        naive local wall-times from the API against naive local now."""
+        if not times:
+            return 0
+        try:
+            from zoneinfo import ZoneInfo
+            if tz_name and tz_name != "auto":
+                local_now = now_utc.astimezone(ZoneInfo(tz_name))
+            else:
+                local_now = now_utc
+        except Exception:
+            local_now = now_utc
+        now_floor = local_now.replace(minute=0, second=0, microsecond=0,
+                                      tzinfo=None)
+        for i, t in enumerate(times):
+            try:
+                dt = datetime.fromisoformat(t)
+            except (TypeError, ValueError):
+                continue
+            if dt.replace(tzinfo=None) >= now_floor:
+                return i
+        return len(times)
+
+    def _fetch_model(self, venue: Dict[str, Any], model: str,
+                     now_utc: Optional[datetime] = None
+                     ) -> Optional[Dict[str, Any]]:
         params = {
             "latitude": venue["lat"], "longitude": venue["lon"],
             "models": model,
@@ -189,24 +229,43 @@ class WeatherEngine:
         try:
             res = self._session.get(OPEN_METEO, params=params, timeout=REQUEST_TIMEOUT)
             if res.status_code != 200:
+                # Surface skipped models loudly — a silently-skipped HRRR
+                # previously left the ensemble looking healthy.
+                log.warning("model %s skipped for %s: HTTP %s",
+                            model, venue.get("slug"), res.status_code)
                 return None
             data = res.json()
-        except (requests.RequestException, ValueError):
+        except requests.RequestException as exc:
+            log.warning("model %s fetch failed for %s: %s",
+                        model, venue.get("slug"), exc)
+            return None
+        except ValueError:
+            log.warning("model %s returned malformed JSON for %s",
+                        model, venue.get("slug"))
             return None
         cur = data.get("current") or {}
         hourly = data.get("hourly") or {}
-        times = hourly.get("time") or []
-        probs = hourly.get("precipitation_probability") or []
-        # Next-60-min max rain probability + ETA (first hour >=50%)
+        all_times = hourly.get("time") or []
+        all_probs = hourly.get("precipitation_probability") or []
+        all_rain_mm = hourly.get("precipitation") or []
+        # Index from NOW (venue-local), not from midnight.
+        now_utc = now_utc or datetime.now(timezone.utc)
+        start = self._hourly_start_index(all_times, venue.get("timezone"),
+                                         now_utc)
+        times = all_times[start:start + 24]
+        probs = all_probs[start:start + 24]
+        rain_mm = all_rain_mm[start:start + 24]
+        # Next-60-min max rain probability + ETA, hourly granularity.
+        # First slot covers the remainder of the current hour.
         rain_prob_60 = None
         rain_eta = None
-        for i, p in enumerate(probs[:5]):
+        for j, p in enumerate(probs[:5]):
             pv = _f(p)
             if pv is None:
                 continue
             rain_prob_60 = pv if rain_prob_60 is None else max(rain_prob_60, pv)
             if rain_eta is None and pv >= 50:
-                rain_eta = i * 60  # hourly granularity -> minutes approx
+                rain_eta = j * 60  # minutes from now, hourly resolution
         snap = {
             "model": model,
             "temp_c": _f(cur.get("temperature_2m")),
@@ -228,9 +287,9 @@ class WeatherEngine:
             "lifted_index": _f(cur.get("lifted_index")),
             "shortwave_wm2": _f(cur.get("shortwave_radiation")),
             "soil_temp_c": _f(cur.get("soil_temperature_0cm")),
-            "hourly_times": times[:24],
-            "hourly_rain_prob": probs[:24],
-            "hourly_rain_mm": (hourly.get("precipitation") or [])[:24],
+            "hourly_times": times,
+            "hourly_rain_prob": probs,
+            "hourly_rain_mm": rain_mm,
             "fetched_at": datetime.now(timezone.utc).isoformat(),
         }
         return snap if snap["temp_c"] is not None or snap["wind_kmh"] is not None else None
@@ -273,7 +332,6 @@ class WeatherEngine:
             "cloud_pct": ("cloud_pct", 20.0),
             "visibility_m": ("visibility_m", 1000.0),
             "wind_kmh": ("wind_kmh", 4.0), "wind_gust_kmh": ("wind_gust_kmh", 5.0),
-            "wind_dir_deg": ("wind_dir_deg", 25.0),
             "cape": ("cape", 200.0), "lifted_index": ("lifted_index", 1.5),
             "shortwave_wm2": ("shortwave_wm2", 80.0),
             "soil_temp_c": ("soil_temp_c", 1.5),
@@ -285,11 +343,19 @@ class WeatherEngine:
             confidence[key] = self._confidence(
                 [s.get(src) for s in snaps],
                 (thresh * 0.5, thresh))
+        # Wind direction: circular (vector) mean weighted by model weight
+        # times wind speed — arithmetic mean breaks across 0/360.
+        consensus["wind_dir_deg"], confidence["wind_dir_deg"] = \
+            self._circular_wind_mean(snaps, w)
         # Majority rain call next 60 min: count models with rain_prob_60max>=50
         votes = sum(1 for s in snaps
                     if (_f(s.get("rain_prob_60max")) or 0) >= 50)
         consensus["rain_call_60"] = votes >= max(1, (len(snaps) + 1) // 2)
         consensus["rain_votes"] = f"{votes}/{len(snaps)}"
+        # Real probability for the next ~60 min: weighted mean of each
+        # model's rain_prob_60max (a genuine %, NOT the yes/no vote).
+        consensus["rain_prob_60_pct"] = self._weighted_mean(
+            [(s.get("rain_prob_60max"), w(s["model"])) for s in snaps])
         etas = [s.get("rain_eta_min") for s in snaps if s.get("rain_eta_min") is not None]
         consensus["rain_eta_min"] = min(etas) if etas else None
         # Ensemble-ish hourly rain probability = mean across models
@@ -347,6 +413,41 @@ class WeatherEngine:
             "track_temp_source": "estimate",
         }
 
+    @staticmethod
+    def _circular_wind_mean(snaps: List[Dict[str, Any]],
+                            weight_fn) -> tuple:
+        """Vector mean of wind direction weighted by model weight * wind
+        speed. Returns (direction_deg, confidence). Handles 0/360 wrap."""
+        sx = sy = 0.0
+        dirs = []
+        for s in snaps:
+            d = _f(s.get("wind_dir_deg"))
+            if d is None:
+                continue
+            mag = max(0.0, _f(s.get("wind_kmh")) or 0.0) * (weight_fn(s["model"]) or 1.0)
+            rad = math.radians(d)
+            sx += mag * math.cos(rad)
+            sy += mag * math.sin(rad)
+            dirs.append(d)
+        if not dirs:
+            return None, "NONE"
+        mean = math.degrees(math.atan2(sy, sx)) % 360.0
+        # Circular spread -> confidence (deg thresholds: tight/loose)
+        if len(dirs) < 2:
+            return round(mean, 1), "LOW"
+        var = 0.0
+        for d in dirs:
+            diff = math.radians(((d - mean + 540) % 360) - 180)
+            var += diff * diff
+        std = math.degrees(math.sqrt(var / len(dirs)))
+        conf = "HIGH" if std <= 15 else "MEDIUM" if std <= 40 else "LOW"
+        return round(mean, 1), conf
+
+    @staticmethod
+    def _dir_delta(a: float, b: float) -> float:
+        """Smallest signed angular difference a-b in [-180, 180]."""
+        return ((a - b + 540) % 360) - 180
+
     # ------------------------------------------------------------- NWS -------
     def _nws_get(self, path: str) -> Optional[Any]:
         try:
@@ -358,16 +459,46 @@ class WeatherEngine:
             pass
         return None
 
-    def _fetch_alerts(self, venue: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _fetch_alerts(self, venue: Dict[str, Any]) -> Dict[str, Any]:
+        """Tri-state alert fetch. NWS failure is UNAVAILABLE, never a
+        silent 'no alerts'. Last-good alerts are kept flagged stale."""
         slug = venue["slug"]
-        cached = self._alerts_cache.get(slug)
-        if cached is not None and time.time() - self._alerts_cache_ts < CACHE_SECONDS:
-            return cached
+        now = time.time()
+        ent = self._alerts_cache.get(slug)
+        if ent is not None and now - self._alerts_cache_ts.get(slug, 0) \
+                < CACHE_SECONDS:
+            return ent
+
+        def _stale_fallback(status: str) -> Dict[str, Any]:
+            if ent and ent.get("items"):
+                age = now - ent.get("ts", now)
+                return {"status": "stale", "items": ent["items"],
+                        "fetched_at": ent.get("fetched_at"),
+                        "age_seconds": round(age, 1),
+                        "note": "alert feed unreachable; showing last-good"}
+            return {"status": status, "items": [], "fetched_at": None,
+                    "age_seconds": None}
+
         data = self._nws_get(
             f"/alerts/active?point={venue['lat']},{venue['lon']}")
-        alerts = []
-        for feat in (data or {}).get("features", []):
+        if data is None:
+            out = _stale_fallback("unavailable")
+            # Do NOT cache failures as fresh truth — retry next cycle.
+            self._alerts_cache_ts[slug] = now - CACHE_SECONDS + 15
+            return out
+
+        now_iso = datetime.now(timezone.utc)
+        seen, alerts = set(), []
+        for feat in data.get("features", []):
             p = feat.get("properties", {})
+            # Drop already-expired alerts
+            exp = self._parse_ts(p.get("expires") or p.get("ends"))
+            if exp is not None and exp < now_iso.timestamp():
+                continue
+            key = (p.get("event"), p.get("onset"))
+            if key in seen:
+                continue
+            seen.add(key)
             alerts.append({
                 "event": p.get("event"),
                 "severity": p.get("severity"),
@@ -378,49 +509,130 @@ class WeatherEngine:
                 "sender": p.get("senderName"),
             })
         alerts.sort(key=lambda a: -SEV_ORDER.get(a.get("severity") or "Unknown", 0))
-        self._alerts_cache[slug] = alerts
-        self._alerts_cache_ts = time.time()
-        return alerts
+        out = {
+            "status": "ok" if alerts else "none",
+            "items": alerts,
+            "fetched_at": now_iso.isoformat(),
+            "age_seconds": 0.0,
+        }
+        self._alerts_cache[slug] = {**out, "ts": now}
+        self._alerts_cache_ts[slug] = now
+        return out
 
-    _alerts_cache_ts = 0.0
+    @staticmethod
+    def _nws_value(prop: Optional[Dict[str, Any]]) -> Optional[float]:
+        """Extract a numeric value from an NWS quantity object
+        ({value, unitCode, qualityControl}) and convert to canonical units
+        (degC, km/h, hPa, m, %, deg). Returns None for null values,
+        rejected QC flags (X/B), or unrecognized units — never guesses."""
+        if not prop:
+            return None
+        qc = prop.get("qualityControl")
+        if qc in ("X", "B"):           # rejected / gross-error flagged
+            return None
+        v = _f(prop.get("value"))
+        if v is None:
+            return None
+        unit = (prop.get("unitCode") or "").split(":")[-1]
+        # canonical conversions: source unit -> target unit per field kind
+        conv = {
+            "degC": lambda x: x,
+            "degF": lambda x: (x - 32) * 5 / 9,
+            "km_h-1": lambda x: x,
+            "m_s-1": lambda x: x * 3.6,
+            "mph": lambda x: x * 1.609344,
+            "kn": lambda x: x * 1.852,
+            "Pa": lambda x: x / 100.0,          # -> hPa
+            "hPa": lambda x: x,
+            "inHg": lambda x: x * 33.8639,
+            "m": lambda x: x,
+            "ft": lambda x: x * 0.3048,
+            "percent": lambda x: x,
+            "degree_(angle)": lambda x: x % 360,
+        }
+        if unit in conv:
+            return conv[unit](v)
+        return None  # unknown unit — do NOT guess
 
     # ------------------------------------------------------------- obs -------
+    STATION_CACHE_SECONDS = 24 * 3600
+    OBS_MAX_AGE_MIN = 30
+
+    def _station_candidates(self, venue: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Nearest-first list of {id, dist_km} observation stations.
+        Uses the documented NWS chain: /points/{lat},{lon} ->
+        properties.observationStations -> station features.
+        Per-venue obs_stations override wins."""
+        slug = venue["slug"]
+        override = venue.get("obs_stations") or []
+        if override:
+            return [{"id": s, "dist_km": None} for s in override]
+        c = self._stations_cache.get(slug)
+        if c and time.time() - c["ts"] < self.STATION_CACHE_SECONDS:
+            return c["list"]
+        out: List[Dict[str, Any]] = []
+        pt = self._nws_get(f"/points/{venue['lat']},{venue['lon']}")
+        stations_url = ((pt or {}).get("properties") or {}).get(
+            "observationStations")
+        if stations_url:
+            # absolute URL from NWS — fetch via same session
+            try:
+                res = self._session.get(stations_url, headers=NWS_HEADERS,
+                                        timeout=NWS_TIMEOUT)
+                feats = res.json().get("features", []) if res.ok else []
+            except (requests.RequestException, ValueError):
+                feats = []
+            for f in feats:
+                sid = (f.get("properties") or {}).get("stationIdentifier")
+                if not sid:
+                    continue
+                coords = (f.get("geometry") or {}).get("coordinates") or []
+                dist = None
+                if len(coords) >= 2:
+                    # equirectangular km (small distances)
+                    dx = (coords[0] - venue["lon"]) * 111.32 * math.cos(
+                        math.radians(venue["lat"]))
+                    dy = (coords[1] - venue["lat"]) * 110.57
+                    dist = round(math.hypot(dx, dy), 1)
+                out.append({"id": sid, "dist_km": dist})
+            out.sort(key=lambda s: s["dist_km"]
+                     if s["dist_km"] is not None else 1e9)
+        self._stations_cache[slug] = {"ts": time.time(), "list": out}
+        return out
+
     def _fetch_obs(self, venue: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         slug = venue["slug"]
         c = self._obs_cache.get(slug)
         if c and time.time() - c["ts"] < OBS_CACHE_SECONDS:
             return c["data"]
-        # stations near point
-        data = self._nws_get(
-            f"/stations?latitude={venue['lat']}&longitude={venue['lon']}"
-            f"&radius=50")
-        features = (data or {}).get("features", [])
-        if not features:
-            self._obs_cache[slug] = {"ts": time.time(), "data": None}
-            return None
-        # nearest by haversine-ish (small area -> equirectangular ok)
-        def dist(f):
-            g = f.get("geometry", {}).get("coordinates", [0, 0])
-            return (g[0] - venue["lon"]) ** 2 + (g[1] - venue["lat"]) ** 2
-        nearest = min(features, key=dist)
-        sid = nearest.get("properties", {}).get("stationIdentifier")
-        if not sid:
-            self._obs_cache[slug] = {"ts": time.time(), "data": None}
-            return None
-        obs = self._nws_get(f"/stations/{sid}/observations/latest")
-        props = (obs or {}).get("properties", {})
-        temp = _f((props.get("temperature") or {}).get("value"))
-        wind = _f((props.get("windSpeed") or {}).get("value"))
-        # NWS returns temp in C, wind in m/s
-        out = {
-            "station": sid,
-            "temp_c": temp,
-            "wind_kmh": round(wind * 3.6, 1) if wind is not None else None,
-            "dewpoint_c": _f((props.get("dewpoint") or {}).get("value")),
-            "rh_pct": _f(props.get("relativeHumidity", {}).get("value")),
-            "wind_dir_deg": _f(props.get("windDirection", {}).get("value")),
-            "obs_time": props.get("timestamp"),
-        }
+        out = None
+        for cand in self._station_candidates(venue)[:5]:
+            sid = cand["id"]
+            obs = self._nws_get(f"/stations/{sid}/observations/latest")
+            props = (obs or {}).get("properties") or {}
+            # Freshness: reject obs older than OBS_MAX_AGE_MIN
+            obs_ts = self._parse_ts(props.get("timestamp"))
+            age_min = ((time.time() - obs_ts) / 60.0
+                       if obs_ts else None)
+            if age_min is None or age_min > self.OBS_MAX_AGE_MIN:
+                continue
+            temp = self._nws_value(props.get("temperature"))
+            if temp is None:
+                continue  # need at least a valid temperature
+            wind = self._nws_value(props.get("windSpeed"))
+            out = {
+                "station": sid,
+                "dist_km": cand.get("dist_km"),
+                "obs_age_min": round(age_min, 1),
+                "temp_c": round(temp, 1),
+                "wind_kmh": round(wind, 1) if wind is not None else None,
+                "dewpoint_c": self._nws_value(props.get("dewpoint")),
+                "rh_pct": self._nws_value(props.get("relativeHumidity")),
+                "wind_dir_deg": self._nws_value(props.get("windDirection")),
+                "pressure_hpa": self._nws_value(props.get("barometricPressure")),
+                "obs_time": props.get("timestamp"),
+            }
+            break
         self._obs_cache[slug] = {"ts": time.time(), "data": out}
         return out
 
@@ -560,11 +772,12 @@ class WeatherEngine:
             inv[m] = 1.0 / (mae + 0.5) if mae is not None else 1.0
         total = sum(inv.values()) or 1.0
         self._weights[slug] = {m: round(v / total, 4) for m, v in inv.items()}
-        # persist hourly — ONE bulk upsert for all models of this venue
-        # (was: one POST per model = N+1)
-        if time.time() - self._last_weight_persist > WEIGHT_PERSIST_SECONDS \
+        # persist hourly PER VENUE — was a single global timestamp, so only
+        # one venue's weights were ever saved per hour
+        if time.time() - self._last_weight_persist.get(slug, 0) \
+                > WEIGHT_PERSIST_SECONDS \
                 and self.supabase_url and self.supabase_key:
-            self._last_weight_persist = time.time()
+            self._last_weight_persist[slug] = time.time()
             rows = []
             for m, wt in self._weights[slug].items():
                 dq = self._err_history.get(f"{slug}|{m}")
@@ -647,6 +860,11 @@ class WeatherEngine:
                 round((values.get("wind_kmh") or 0) - (obs.get("wind_kmh") or 0), 1)
                 if values.get("wind_kmh") is not None and obs.get("wind_kmh") is not None
                 else None)
+            if values.get("wind_dir_deg") is not None \
+                    and obs.get("wind_dir_deg") is not None:
+                obs_block["delta_wind_dir_deg"] = round(
+                    self._dir_delta(values["wind_dir_deg"],
+                                    obs["wind_dir_deg"]), 1)
 
         self._update_weights(slug, snaps, obs)
 
@@ -668,7 +886,13 @@ class WeatherEngine:
                     [s.get("rain_prob_60max") for s in snaps], (20, 40)),
             },
             "hourly_rain_prob": cons["values"].get("hourly_rain_prob"),
-            "alerts": alerts,
+            # provider valid-time of first hourly slot (vs fetched_at wall clock)
+            "forecast_valid_from": next(
+                (s.get("hourly_times", [None])[0] for s in snaps
+                 if s.get("hourly_times")), None),
+            "alerts": alerts.get("items", []),
+            "alerts_meta": {k: alerts.get(k) for k in
+                            ("status", "fetched_at", "age_seconds", "note")},
             "lightning": lightning,
             "radar": radar,
             "obs": obs_block,
@@ -699,6 +923,8 @@ class WeatherEngine:
             return {"venue_slug": slug, "offline": True, "stale": True,
                     "age_seconds": None, "error": "weather provider unreachable",
                     "fetched_at": None, "consensus": {}, "alerts": [],
+                    "alerts_meta": {"status": "unavailable",
+                                    "fetched_at": None, "age_seconds": None},
                     "rain_call": {}, "lightning": {"level": "UNKNOWN", "proxy": True},
                     "radar": {"status": "unavailable"}, "obs": None,
                     "manual_override": {"active": False}}

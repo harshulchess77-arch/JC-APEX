@@ -223,46 +223,63 @@ class UnifiedTelemetryBridge:
             time.sleep(60)
 
     def _weather_state_for_oracle(self):
-        """Map the freshest venue payload to ai_oracle.WeatherState dict."""
+        """Map the ACTIVE venue's freshest payload to ai_oracle.WeatherState.
+        Missing data stays null — the oracle suppresses weather advice on
+        nulls/offline instead of acting on fabricated defaults."""
         if not self.weather_payloads:
             return None
-        # Use the first configured venue (pit wall default)
-        p = next(iter(self.weather_payloads.values()))
+        # Active venue = configured venue if present, else first payload.
+        want = getattr(self.weather_engine, "only_venue", "") or \
+            os.getenv("WEATHER_VENUE", "")
+        p = self.weather_payloads.get(want) or \
+            next(iter(self.weather_payloads.values()))
         c = p.get("consensus") or {}
-        if p.get("offline") or c.get("temp_c") is None:
+        stale = bool(p.get("stale"))
+        offline = bool(p.get("offline"))
+        if offline or c.get("temp_c") is None:
             return {
-                "ambient_temp": 25.0, "track_temp": 32.0,
-                "rain_probability": 0.0, "wind_speed": 0.0,
-                "wind_direction": 0.0, "grip_coefficient": 1.0,
-                "humidity": 50.0, "last_updated": time.time(),
-                "weather_offline": True,
+                "ambient_temp": None, "track_temp": None,
+                "rain_probability": None, "wind_speed": None,
+                "wind_direction": None, "grip_coefficient": None,
+                "humidity": None, "last_updated": time.time(),
+                "weather_offline": True, "weather_stale": stale,
             }
         rain = (p.get("rain_call") or {})
-        rain_prob = rain.get("next_60min")
+        # REAL probability (%): consensus rain_prob_60_pct, else mean of
+        # per-model rain_prob_60max — never the yes/no vote.
+        rain_prob = c.get("rain_prob_60_pct")
         if rain_prob is None:
-            rain_prob = c.get("rain_prob_pct") or 0.0
-        # crude grip from rain + track temp (same family as web heuristic)
-        grip = 1.0
-        if rain_prob and rain_prob >= 60:
-            grip -= 0.35
-        elif rain_prob and rain_prob >= 30:
-            grip -= 0.15
-        tt = c.get("track_temp_est_c") or c.get("temp_c") or 25.0
-        if tt < 20:
-            grip -= 0.1
-        elif tt > 45:
-            grip -= 0.05
+            probs = [m.get("rain_prob_60max")
+                     for m in (p.get("models") or {}).values()]
+            probs = [x for x in probs if isinstance(x, (int, float))]
+            rain_prob = sum(probs) / len(probs) if probs else None
+        # Grip heuristic — keep in sync with web calculateGripCoefficient
+        # (rain>60 -> -0.35, >30 -> -0.15, track<20C -> -0.10, >45C -> -0.05).
+        grip = None
+        if rain_prob is not None:
+            grip = 1.0
+            if rain_prob > 60:
+                grip -= 0.35
+            elif rain_prob > 30:
+                grip -= 0.15
+        tt = c.get("track_temp_est_c")
+        if tt is not None and grip is not None:
+            if tt < 20:
+                grip -= 0.10
+            elif tt > 45:
+                grip -= 0.05
+            grip = round(max(0.4, min(1.0, grip)), 3)
         return {
-            "ambient_temp": c.get("temp_c") or 25.0,
-            "track_temp": tt,
-            "rain_probability": float(rain_prob or 0.0),
-            "wind_speed": c.get("wind_kmh") or 0.0,
-            "wind_direction": c.get("wind_dir_deg") or 0.0,
-            "grip_coefficient": round(max(0.4, min(1.0, grip)), 3),
-            "humidity": c.get("rh_pct") or 50.0,
+            "ambient_temp": c.get("temp_c"),
+            "track_temp": tt if tt is not None else c.get("temp_c"),
+            "rain_probability": rain_prob,
+            "wind_speed": c.get("wind_kmh"),
+            "wind_direction": c.get("wind_dir_deg"),
+            "grip_coefficient": grip,
+            "humidity": c.get("rh_pct"),
             "last_updated": time.time(),
-            "weather_offline": bool(p.get("offline")),
-            "weather_stale": bool(p.get("stale")),
+            "weather_offline": offline,
+            "weather_stale": stale,
             "weather_rain_eta_min": rain.get("eta_min"),
             "weather_rain_confidence": rain.get("confidence"),
         }

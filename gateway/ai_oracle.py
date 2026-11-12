@@ -70,28 +70,44 @@ class TelemetryFrame:
 
 @dataclass
 class WeatherState:
-    """Live weather parameters with null-safety"""
-    ambient_temp: float = 25.0
-    track_temp: float = 32.0
-    rain_probability: float = 15.0
-    wind_speed: float = 8.5
-    wind_direction: float = 270.0
-    grip_coefficient: float = 1.0
-    humidity: float = 65.0
+    """Live weather parameters. All weather fields are Optional — None means
+    'no data', never a fabricated default. Weather advice is suppressed when
+    weather_offline is set or required values are None."""
+    ambient_temp: Optional[float] = None
+    track_temp: Optional[float] = None
+    rain_probability: Optional[float] = None   # percent 0-100
+    wind_speed: Optional[float] = None        # km/h
+    wind_direction: Optional[float] = None    # deg FROM
+    grip_coefficient: Optional[float] = None
+    humidity: Optional[float] = None          # percent
     last_updated: float = 0.0
+    weather_offline: bool = False
+    weather_stale: bool = False
+    weather_rain_eta_min: Optional[float] = None
+    weather_rain_confidence: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Dict) -> 'WeatherState':
-        """Safe constructor with null-checks"""
+        """Null-safe constructor — missing values stay None."""
+        def _num(k):
+            v = data.get(k)
+            try:
+                return float(v) if v is not None else None
+            except (TypeError, ValueError):
+                return None
         return cls(
-            ambient_temp=float(data.get('ambient_temp', 25.0)),
-            track_temp=float(data.get('track_temp', 32.0)),
-            rain_probability=float(data.get('rain_probability', 15.0)),
-            wind_speed=float(data.get('wind_speed', 8.5)),
-            wind_direction=float(data.get('wind_direction', 270.0)),
-            grip_coefficient=float(data.get('grip_coefficient', 1.0)),
-            humidity=float(data.get('humidity', 65.0)),
-            last_updated=float(data.get('last_updated', time.time())),
+            ambient_temp=_num('ambient_temp'),
+            track_temp=_num('track_temp'),
+            rain_probability=_num('rain_probability'),
+            wind_speed=_num('wind_speed'),
+            wind_direction=_num('wind_direction'),
+            grip_coefficient=_num('grip_coefficient'),
+            humidity=_num('humidity'),
+            last_updated=_num('last_updated') or time.time(),
+            weather_offline=bool(data.get('weather_offline')),
+            weather_stale=bool(data.get('weather_stale')),
+            weather_rain_eta_min=_num('weather_rain_eta_min'),
+            weather_rain_confidence=data.get('weather_rain_confidence'),
         )
 
 
@@ -231,55 +247,76 @@ class WeatherStrategyEngine:
         if len(self.weather_history) > self.max_history:
             self.weather_history.pop(0)
 
+    @staticmethod
+    def _weather_usable(weather: 'WeatherState') -> bool:
+        """Weather advice requires live, non-offline data with the key
+        fields present. Offline/stale-with-nulls suppresses all of it."""
+        if weather.weather_offline:
+            return False
+        return (weather.rain_probability is not None
+                or weather.grip_coefficient is not None
+                or weather.track_temp is not None)
+
     def calculate_optimal_throttle(self, weather: WeatherState, current_speed: float) -> float:
         """Calculate optimal throttle percentage based on weather"""
         base_throttle = 1.0
 
         # Rain penalty
-        if weather.rain_probability > 60:
-            base_throttle *= 0.75
-        elif weather.rain_probability > 30:
-            base_throttle *= 0.85
+        if weather.rain_probability is not None:
+            if weather.rain_probability > 60:
+                base_throttle *= 0.75
+            elif weather.rain_probability > 30:
+                base_throttle *= 0.85
 
         # Grip penalty
-        base_throttle *= weather.grip_coefficient
+        if weather.grip_coefficient is not None:
+            base_throttle *= weather.grip_coefficient
 
         # Temperature penalty (too hot or too cold)
-        if weather.track_temp > 45:
-            base_throttle *= 0.90
-        elif weather.track_temp < 20:
-            base_throttle *= 0.92
+        if weather.track_temp is not None:
+            if weather.track_temp > 45:
+                base_throttle *= 0.90
+            elif weather.track_temp < 20:
+                base_throttle *= 0.92
 
         # Wind penalty (headwind assumed if direction within 45 degrees of movement)
         # Simplified: high wind always adds resistance
-        if weather.wind_speed > 20:
+        if weather.wind_speed is not None and weather.wind_speed > 20:
             base_throttle *= 0.95
 
         return max(0.5, min(1.0, base_throttle))
 
     def generate_weather_recommendation(self, weather: WeatherState) -> Optional[AIRecommendation]:
-        """Generate weather-based tactical recommendation"""
+        """Generate weather-based tactical recommendation.
+        Returns None when weather data is offline or missing — never
+        issues advice from fabricated values."""
+        if not self._weather_usable(weather):
+            return None
         priority = 'LOW'
         message = None
+        rain = weather.rain_probability
+        grip = weather.grip_coefficient
+        tt = weather.track_temp
+        wspd = weather.wind_speed
 
-        if weather.rain_probability > 70:
+        if rain is not None and rain > 70:
             priority = 'CRITICAL'
-            message = f"HEAVY RAIN IMMINENT ({weather.rain_probability:.0f}%). REDUCE SPEED, INCREASE SEPARATION."
-        elif weather.rain_probability > 40:
+            message = f"HEAVY RAIN IMMINENT ({rain:.0f}%). REDUCE SPEED, INCREASE SEPARATION."
+        elif rain is not None and rain > 40:
             priority = 'HIGH'
-            message = f"RAIN LIKELY ({weather.rain_probability:.0f}%). CONSERVE ENERGY FOR WET CONDITIONS."
-        elif weather.grip_coefficient < 0.6:
+            message = f"RAIN LIKELY ({rain:.0f}%). CONSERVE ENERGY FOR WET CONDITIONS."
+        elif grip is not None and grip < 0.6:
             priority = 'HIGH'
-            message = f"LOW GRIP DETECTED ({weather.grip_coefficient*100:.0f}%). AVOID AGGRESSIVE BRAKING."
-        elif weather.grip_coefficient < 0.8:
+            message = f"LOW GRIP DETECTED ({grip*100:.0f}%). AVOID AGGRESSIVE BRAKING."
+        elif grip is not None and grip < 0.8:
             priority = 'MEDIUM'
-            message = f"REDUCED GRIP ({weather.grip_coefficient*100:.0f}%). MODULATE THROTTLE SMOOTHLY."
-        elif weather.track_temp > 50:
+            message = f"REDUCED GRIP ({grip*100:.0f}%). MODULATE THROTTLE SMOOTHLY."
+        elif tt is not None and tt > 50:
             priority = 'HIGH'
-            message = f"EXTREME TRACK TEMP ({weather.track_temp:.1f}°C). TIRE DEGRADATION WARNING."
-        elif weather.wind_speed > 25:
+            message = f"EXTREME TRACK TEMP ({tt:.1f}°C). TIRE DEGRADATION WARNING."
+        elif wspd is not None and wspd > 25:
             priority = 'MEDIUM'
-            message = f"STRONG WIND ({weather.wind_speed:.1f} km/h). ADJUST CORNERING LINES."
+            message = f"STRONG WIND ({wspd:.1f} km/h). ADJUST CORNERING LINES."
 
         if message:
             return AIRecommendation(

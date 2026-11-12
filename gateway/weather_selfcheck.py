@@ -46,20 +46,35 @@ def check_venue(e, venue):
           f"score={(p.get('lightning') or {}).get('score')}")
     print(f"  radar: status={radar.get('status')} sites={radar.get('sites')} "
           f"frame={radar.get('frame_time')}")
-    print(f"  alerts: {len(alerts)}" +
-          (f" -> {[a['event'] for a in alerts[:3]]}" if alerts else ""))
+    am = p.get("alerts_meta") or {}
+    print(f"  alerts: status={am.get('status')} count={len(alerts)}"
+          + (f" age={am.get('age_seconds')}s" if am.get('age_seconds') else "")
+          + (f" -> {[a['event'] for a in alerts[:3]]}" if alerts else ""))
+    print(f"  rain_prob_60_pct={c.get('rain_prob_60_pct')}% "
+          f"(real probability, not the yes/no vote)")
     if obs:
         print(f"  obs[{obs.get('station')}]: temp={obs.get('temp_c')}C "
+              f"dist={obs.get('dist_km')}km age={obs.get('obs_age_min')}min "
               f"delta={obs.get('delta_temp_c')}C wind={obs.get('wind_kmh')}km/h "
+              f"dir_delta={obs.get('delta_wind_dir_deg')}deg "
               f"@ {obs.get('obs_time')}")
     else:
-        print("  obs: none (no NWS station within 50km or API unreachable)")
+        print("  obs: none (no fresh NWS station obs <=30min)")
     mo = p.get("manual_override") or {}
     if mo.get("active"):
         print(f"  MANUAL OVERRIDE active: track={mo.get('track_state')} "
               f"expires_in={mo.get('expires_in_min')}min by={mo.get('by')}")
+    print(f"  model_weights={p.get('model_weights')}")
+    print(f"  forecast_valid_from={p.get('forecast_valid_from')} "
+          f"fetched_at={p.get('fetched_at')}")
 
-    ok = (not p.get("offline")) and len(models) >= 2
+    # Degraded conditions: offline, <2 models, missing HRRR/NBM at US
+    # venues, or alert feed unavailable.
+    missing_key = [m for m in ("gfs_hrrr", "ncep_nbm_conus") if m not in models]
+    ok = (not p.get("offline")) and len(models) >= 2 \
+        and not missing_key and am.get("status") != "unavailable"
+    if missing_key:
+        print(f"  MISSING KEY MODELS: {missing_key}")
     print(f"  => {'OK' if ok else 'DEGRADED'}")
     return ok
 
