@@ -32,6 +32,18 @@ export default function WeatherStrip() {
           getWeatherRiskLevel } = useWeather();
   const [open, setOpen] = useState(false);
 
+  // All displayed times in VENUE-LOCAL time (not browser-local).
+  const fmtTime = (iso) => {
+    if (!iso) return '';
+    try {
+      return new Date(iso).toLocaleTimeString([], {
+        hour: '2-digit', minute: '2-digit',
+        timeZone: venue?.timezone || undefined,
+        timeZoneName: 'short',
+      });
+    } catch { return ''; }
+  };
+
   const w = weather;
   const riskLevel = getWeatherRiskLevel();
   const riskColor = { CRITICAL: '#FF1E42', HIGH: '#FFB300', MODERATE: '#FFA500', OPTIMAL: '#10B981', 'NO DATA': '#666' }[riskLevel];
@@ -45,8 +57,20 @@ export default function WeatherStrip() {
   const windUnit = units.wind === 'mph' ? 'mph' : 'km/h';
   const wspd = (k) => k == null ? '—' : units.wind === 'mph' ? (k * 0.621371).toFixed(0) : k.toFixed(0);
 
-  const cell = (label, value, color = '#fff') => (
-    <div className="rounded border border-white/[0.06] bg-white/[0.02] px-2 py-1.5 min-w-[64px]">
+  const spreadLabel = (key, unit = '') => {
+    const s = w.spread?.[key];
+    if (!s || s.min == null || s.max == null) return null;
+    return `${s.min}–${s.max}${unit}`;
+  };
+  const confReason = (key) => {
+    const c = w.confidence?.[key] || '—';
+    const s = w.spread?.[key];
+    const reason = s ? `spread ${s.min}–${s.max}` : 'single model';
+    return `${c} (${reason})`;
+  };
+
+  const cell = (label, value, color = '#fff', title) => (
+    <div className="rounded border border-white/[0.06] bg-white/[0.02] px-2 py-1.5 min-w-[64px]" title={title}>
       <div className="text-[7px] font-mono text-white/25 tracking-wider uppercase">{label}</div>
       <div className="text-xs font-display font-black" style={{ color }}>{value}</div>
     </div>
@@ -76,7 +100,8 @@ export default function WeatherStrip() {
           </div>
         ) : (
           <>
-            {cell('AIR', w.ambientTemp == null ? '—' : `${t(w.ambientTemp)}${tempUnit}`, riskColor)}
+            {cell('AIR', w.ambientTemp == null ? '—' : `${t(w.ambientTemp)}${tempUnit}`,
+                  riskColor, spreadLabel('temp_c') ? `model range ${spreadLabel('temp_c')}°C · src ${w.dataSource}` : `src ${w.dataSource}`)}
             {cell('TRACK', w.trackTemp == null ? '—'
                   : `${t(w.trackTemp)}${tempUnit}${w.trackTempSource === 'manual_ir' ? ' IR' : ' est'}`,
                   w.trackTempSource === 'manual_ir' ? '#FFD166' : riskColor)}
@@ -86,7 +111,8 @@ export default function WeatherStrip() {
                     ? (w.rainCall.next_60min ? 'YES' : 'no')
                     : `${Math.round(w.rainProbability)}%`,
                   w.rainCall?.next_60min ? '#FF1E42' : '#10B981')}
-            {cell('WIND', `${wspd(w.windSpeed)} ${windUnit} ${dirText(w.windDirection)}`, '#9aa4b8')}
+            {cell('WIND', `${wspd(w.windSpeed)} ${windUnit} ${dirText(w.windDirection)}`, '#9aa4b8',
+                  spreadLabel('wind_kmh') ? `model range ${spreadLabel('wind_kmh')} km/h` : undefined)}
             {cell('GUST', `${wspd(w.windGust)} ${windUnit}`, '#9aa4b8')}
             {cell('HUMID', w.humidity == null ? '—' : `${Math.round(w.humidity)}%`, '#9aa4b8')}
             {cell('DEWPT', w.dewPointC == null ? '—' : `${t(w.dewPointC)}${tempUnit}`, '#9aa4b8')}
@@ -190,11 +216,15 @@ export default function WeatherStrip() {
             <div className="text-[9px] font-mono text-white/40 mt-0.5">
               gust {wspd(w.windGust)} · {w.pressureHpa != null ? `${w.pressureHpa.toFixed(0)} hPa` : '—'}
             </div>
-            {wc && venue?.heading_deg != null && (
-              <div className="text-[9px] font-mono mt-1" style={{ color: Math.abs(wc.headwind) > 8 ? '#FFB300' : '#10B981' }}>
-                head {wc.headwind > 0 ? '+' : ''}{wc.headwind} · cross {wc.crosswind > 0 ? '+' : ''}{wc.crosswind} km/h
-              </div>
-            )}
+            {wc && venue?.heading_deg != null && (() => {
+              const f = units.wind === 'mph' ? 0.621371 : 1;
+              const wu = units.wind === 'mph' ? 'mph' : 'km/h';
+              return (
+                <div className="text-[9px] font-mono mt-1" style={{ color: Math.abs(wc.headwind) > 8 ? '#FFB300' : '#10B981' }}>
+                  head {wc.headwind > 0 ? '+' : ''}{(wc.headwind * f).toFixed(1)} · cross {wc.crosswind > 0 ? '+' : ''}{(wc.crosswind * f).toFixed(1)} {wu}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Confidence + obs */}
@@ -202,23 +232,26 @@ export default function WeatherStrip() {
             <div className="text-[8px] font-mono text-white/30 tracking-widest uppercase mb-1.5 flex items-center gap-1">
               <Eye className="w-3 h-3" /> Confidence & Obs
             </div>
-            <div className="flex gap-2 text-[9px] font-mono">
+            <div className="text-[9px] font-mono text-white/40 mt-0.5" title="model agreement (spread across models)">
+              src: {w.dataSource} · age {ageLabel(w.ageSeconds)}
+            </div>
+            <div className="flex flex-col gap-0.5 text-[9px] font-mono mt-1.5">
               {['temp_c', 'rain_prob_pct', 'wind_kmh'].map(k => (
-                <span key={k} style={{ color: CONF_COLOR[w.confidence?.[k]] || '#666' }}>
+                <span key={k} style={{ color: CONF_COLOR[w.confidence?.[k]] || '#666' }} title={confReason(k)}>
                   {k === 'temp_c' ? 'TEMP' : k === 'rain_prob_pct' ? 'RAIN' : 'WIND'}:{' '}
-                  {(w.confidence?.[k] || '—').slice(0, 1)}
+                  {confReason(k)}
                 </span>
               ))}
             </div>
             {w.obs ? (
               <div className="text-[9px] font-mono text-white/40 mt-1.5">
-                obs[{w.obs.station}]: {w.obs.temp_c}°C
+                obs[{w.obs.station}{w.obs.station_source === 'station' ? '·PWS' : ''}]: {w.obs.temp_c}°C
                 {w.obs.delta_temp_c != null && (
                   <span style={{ color: Math.abs(w.obs.delta_temp_c) > 3 ? '#FFB300' : '#10B981' }}>
                     {' '}Δ{w.obs.delta_temp_c > 0 ? '+' : ''}{w.obs.delta_temp_c}°C
                   </span>
                 )}
-                {w.obs.obs_time && ` · ${new Date(w.obs.obs_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
+                {w.obs.obs_time && ` · ${fmtTime(w.obs.obs_time)}`}
               </div>
             ) : <div className="text-[9px] font-mono text-white/25 mt-1.5">no station obs</div>}
             {w.modelWeights && Object.keys(w.modelWeights).length > 0 && (
@@ -242,7 +275,7 @@ export default function WeatherStrip() {
               )}
               {w.alerts?.length ? w.alerts.slice(0, 3).map((a, i) => (
                 <div key={i} className="text-[9px] font-mono text-[#FFB300] truncate" title={a.headline}>
-                  {a.event}{a.expires ? ` → ${new Date(a.expires).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                  {a.event}{a.expires ? ` → ${fmtTime(a.expires)}` : ''}
                 </div>
               )) : (w.alertsMeta?.status === 'ok' || w.alertsMeta?.status === 'none') && (
                 <span className="text-[#10B981]">no active NWS alerts</span>

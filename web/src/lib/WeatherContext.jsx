@@ -153,6 +153,9 @@ export function WeatherProvider({ children }) {
     min15Strip: raw.min15_strip || null,
     hourlyRainProb: raw.hourly_rain_prob || null,
     confidence: raw.confidence || {},
+    spread: raw.spread || {},
+    dataSource: cons.ambient_override ? 'manual'
+      : (raw.station_obs ? 'station' : raw.obs ? 'model+obs' : 'model'),
     alerts: raw.alerts || [],
     alertsMeta: raw.alerts_meta || null,
     lightning: raw.lightning || null,

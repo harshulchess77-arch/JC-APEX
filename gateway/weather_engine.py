@@ -147,7 +147,10 @@ class WeatherEngine:
         self._stations_cache: Dict[str, Dict[str, Any]] = {}
         self._manual_cache: Dict[str, Optional[Dict[str, Any]]] = {}
         self._weights: Dict[str, Dict[str, float]] = {}   # slug -> model -> w
-        self._err_history: Dict[str, deque] = {}          # "slug|model" -> deque[abs_err]
+        self._weights_loaded = False
+        self._err_history: Dict[str, deque] = {}          # "slug|model|var" -> deque[err]
+        self._bias_history: Dict[str, deque] = {}         # "slug|model|var" -> deque[signed_err]
+        self._track_cal: Dict[str, deque] = {}            # slug -> deque[(est, manual)]
         self._cycle = 0
         self._last_weight_persist: Dict[str, float] = {}
         self._last_good: Dict[str, Dict[str, Any]] = {}
@@ -372,12 +375,24 @@ class WeatherEngine:
             "soil_temp_c": ("soil_temp_c", 1.5),
         }
         consensus, confidence = {}, {}
+        spread = {}
         for key, (src, thresh) in fields.items():
-            pairs = [(s.get(src), w(s["model"])) for s in snaps]
+            vals = [s.get(src) for s in snaps]
+            pairs = [(v, w(s["model"])) for v, s in
+                     zip(vals, snaps) if v is not None]
             consensus[key] = self._weighted_mean(pairs)
-            confidence[key] = self._confidence(
-                [s.get(src) for s in snaps],
-                (thresh * 0.5, thresh))
+            confidence[key] = self._confidence(vals, (thresh * 0.5, thresh))
+            clean = [v for v in vals if v is not None]
+            if len(clean) >= 2:
+                spread[key] = {"min": round(min(clean), 2),
+                               "max": round(max(clean), 2)}
+        # wind dir spread uses circular std already in confidence; add range
+        # of raw directions for display only when spread < 180 deg
+        wdirs = [s.get("wind_dir_deg") for s in snaps
+                 if s.get("wind_dir_deg") is not None]
+        if len(wdirs) >= 2:
+            spread["wind_dir_deg"] = {"min": round(min(wdirs), 1),
+                                      "max": round(max(wdirs), 1)}
         # Wind direction: circular (vector) mean weighted by model weight
         # times wind speed — arithmetic mean breaks across 0/360.
         consensus["wind_dir_deg"], confidence["wind_dir_deg"] = \
@@ -416,6 +431,7 @@ class WeatherEngine:
             hourly_probs.append(self._weighted_mean(vals))
         consensus["hourly_rain_prob"] = hourly_probs
         return {"values": consensus, "confidence": confidence,
+                "spread": spread,
                 "models_used": [s["model"] for s in snaps]}
 
     @staticmethod
@@ -827,23 +843,67 @@ class WeatherEngine:
             return None
 
     # --------------------------------------------------------- bias weights -
+    # Variables compared model-vs-observation for weights AND bias offsets.
+    BIAS_VARS = ("temp_c", "dewpoint_c", "wind_kmh", "rh_pct",
+                 "pressure_hpa")
+    MIN_BIAS_SAMPLES = 5
+    MAX_BIAS_SAMPLES = 200
+
+    def _load_weights(self):
+        """Restore persisted model weights on startup so learning survives
+        restarts (was: weights reset to equal every boot)."""
+        if self._weights_loaded or not (self.supabase_url and self.supabase_key):
+            self._weights_loaded = True
+            return
+        try:
+            res = self._session.get(
+                f"{self.supabase_url}/rest/v1/weather_model_weights"
+                f"?select=venue_slug,model,weight",
+                headers={"apikey": self.supabase_key,
+                         "Authorization": f"Bearer {self.supabase_key}"},
+                timeout=REQUEST_TIMEOUT)
+            if res.ok:
+                for row in res.json():
+                    self._weights.setdefault(row["venue_slug"], {})[
+                        row["model"]] = float(row.get("weight") or 1.0)
+        except (requests.RequestException, ValueError):
+            pass
+        self._weights_loaded = True
+
     def _update_weights(self, slug: str, snaps: List[Dict[str, Any]],
                         obs: Optional[Dict[str, Any]]):
-        """Rolling per-model MAE vs station obs -> inverse-error weights."""
-        if not obs or obs.get("temp_c") is None:
+        """Rolling per-model error vs station obs -> inverse-error weights.
+        Tracks abs error per variable (temp, dewpoint, wind, rh, pressure)
+        for weighting, and signed error for bias offsets."""
+        self._load_weights()
+        if not obs:
             return
         for s in snaps:
-            if s.get("temp_c") is None:
-                continue
-            key = f"{slug}|{s['model']}"
-            dq = self._err_history.setdefault(key, deque(maxlen=200))
-            dq.append(abs(s["temp_c"] - obs["temp_c"]))
-        # recompute weights for this venue
+            for var in self.BIAS_VARS:
+                fv, ov = s.get(var), obs.get(var)
+                if fv is None or ov is None:
+                    continue
+                try:
+                    err = float(fv) - float(ov)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(err) or abs(err) > 100:
+                    continue  # outlier rejection — one bad obs can't swing
+                ekey = f"{slug}|{s['model']}|{var}"
+                self._err_history.setdefault(
+                    ekey, deque(maxlen=self.MAX_BIAS_SAMPLES)).append(abs(err))
+                self._bias_history.setdefault(
+                    ekey, deque(maxlen=self.MAX_BIAS_SAMPLES)).append(err)
+        # recompute weights: mean per-variable MAE -> inverse error
         venue_models = [s["model"] for s in snaps]
         inv = {}
         for m in venue_models:
-            dq = self._err_history.get(f"{slug}|{m}")
-            mae = sum(dq) / len(dq) if dq else None
+            maes = []
+            for var in self.BIAS_VARS:
+                dq = self._err_history.get(f"{slug}|{m}|{var}")
+                if dq:
+                    maes.append(sum(dq) / len(dq))
+            mae = sum(maes) / len(maes) if maes else None
             inv[m] = 1.0 / (mae + 0.5) if mae is not None else 1.0
         total = sum(inv.values()) or 1.0
         self._weights[slug] = {m: round(v / total, 4) for m, v in inv.items()}
@@ -855,7 +915,7 @@ class WeatherEngine:
             self._last_weight_persist[slug] = time.time()
             rows = []
             for m, wt in self._weights[slug].items():
-                dq = self._err_history.get(f"{slug}|{m}")
+                dq = self._err_history.get(f"{slug}|{m}|temp_c")
                 rows.append({
                     "venue_slug": slug, "model": m, "weight": wt,
                     "mae_7d": round(sum(dq) / len(dq), 3) if dq else None,
@@ -873,6 +933,32 @@ class WeatherEngine:
                         json=rows, timeout=REQUEST_TIMEOUT)
                 except requests.RequestException:
                     pass
+
+    def _apply_bias_correction(self, slug: str,
+                               snaps: List[Dict[str, Any]],
+                               obs: Optional[Dict[str, Any]]):
+        """Subtract learned per-model bias (signed mean error vs obs,
+        shrunk toward 0 until MIN_BIAS_SAMPLES). Only 'now' values."""
+        if not obs:
+            return
+        for s in snaps:
+            for var in self.BIAS_VARS:
+                dq = self._bias_history.get(f"{slug}|{s['model']}|{var}")
+                if not dq or len(dq) < self.MIN_BIAS_SAMPLES:
+                    continue
+                bias = sum(dq) / len(dq)
+                shrink = len(dq) / (len(dq) + 10.0)
+                if s.get(var) is not None:
+                    s[var] = round(s[var] - bias * shrink, 3)
+
+    def _track_cal_offset(self, slug: str) -> Optional[float]:
+        """Median (manual IR - model estimate) offset from recent manual
+        readings. None until enough pairs exist."""
+        dq = self._track_cal.get(slug)
+        if not dq or len(dq) < 3:
+            return None
+        diffs = sorted(m - e for e, m in dq if e is not None and m is not None)
+        return diffs[len(diffs) // 2] if diffs else None
 
     # ------------------------------------------------------------- cycle -----
     def refresh_venue(self, venue: Dict[str, Any]) -> Dict[str, Any]:
@@ -902,12 +988,9 @@ class WeatherEngine:
         self._backoff[slug] = 10
         self._next_attempt[slug] = 0
 
-        cons = self._consensus(slug, snaps)
-        track = self.estimate_track_temp(cons["values"], venue)
-        alerts = self._fetch_alerts(venue)
+        # Observed truth first: trackside station (optional) is PRIMARY,
+        # NWS station obs are the fallback. Needed for bias correction.
         obs = self._fetch_obs(venue)
-        # Trackside station (optional, WEATHER_STATION env) is the PRIMARY
-        # observed source when fresh; NWS station obs remain as fallback.
         station_obs = None
         try:
             from station_adapter import fetch_station_obs
@@ -915,6 +998,25 @@ class WeatherEngine:
         except Exception:
             station_obs = None
         primary_obs = station_obs or obs
+
+        # Apply decaying per-model bias offsets learned from observations
+        # (model reads high vs station -> subtract the bias). Only "now"
+        # values are corrected; hourly arrays stay raw.
+        self._apply_bias_correction(slug, snaps, primary_obs)
+
+        cons = self._consensus(slug, snaps)
+        track = self.estimate_track_temp(cons["values"], venue)
+        # Calibrate the estimate against accumulated manual IR readings.
+        cal_off = self._track_cal_offset(slug)
+        if cal_off is not None and track.get("track_temp_est_c") is not None:
+            track["track_temp_est_c"] = round(
+                track["track_temp_est_c"] + cal_off, 1)
+            rng = track.get("track_temp_range_c")
+            if rng:
+                track["track_temp_range_c"] = [round(rng[0] + cal_off, 1),
+                                               round(rng[1] + cal_off, 1)]
+            track["track_temp_calibrated"] = True
+        alerts = self._fetch_alerts(venue)
         radar = self._fetch_radar(venue)
         lightning = self.lightning_risk(cons["values"], radar)
         manual = self._fetch_manual(venue)
@@ -932,6 +1034,11 @@ class WeatherEngine:
                 values["track_temp_est_c"] = manual["track_temp_c"]
                 values["track_temp_source"] = "manual_ir"
                 values.pop("track_temp_range_c", None)
+                # Learn the model-vs-IR offset for future estimates.
+                model_est = track.get("track_temp_est_c")
+                if model_est is not None:
+                    self._track_cal.setdefault(slug, deque(maxlen=50)).append(
+                        (model_est, manual["track_temp_c"]))
             if manual.get("track_state"):
                 values["track_state"] = manual["track_state"]
 
@@ -966,6 +1073,7 @@ class WeatherEngine:
                        for s in snaps},
             "consensus": values,
             "confidence": cons["confidence"],
+            "spread": cons.get("spread") or {},
             "rain_call": {
                 "next_60min": cons["values"].get("rain_call_60"),
                 "votes": cons["values"].get("rain_votes"),

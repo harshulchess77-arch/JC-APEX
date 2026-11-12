@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import unittest
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -455,6 +456,28 @@ class TestOracleWeatherInput(unittest.TestCase):
         self.assertIsNone(ws["rain_probability"])
         self.assertIsNone(ws["ambient_temp"])
 
+    def test_active_venue_selected_not_first(self):
+        """Oracle must use the ACTIVE venue, not dict-order first."""
+        import os
+        os.environ["WEATHER_VENUE"] = "jekyll_island"
+        try:
+            payloads = {
+                "road_atlanta": {"venue_slug": "road_atlanta",
+                                 "offline": False, "stale": False,
+                                 "consensus": {"temp_c": 30.0},
+                                 "rain_call": {}, "models": {}},
+                "jekyll_island": {"venue_slug": "jekyll_island",
+                                  "offline": False, "stale": False,
+                                  "consensus": {"temp_c": 14.0},
+                                  "rain_call": {}, "models": {}},
+            }
+            b = self._bridge(payloads)
+            b.weather_engine.only_venue = "jekyll_island"
+            ws = b._weather_state_for_oracle()
+            self.assertAlmostEqual(ws["ambient_temp"], 14.0)
+        finally:
+            os.environ.pop("WEATHER_VENUE", None)
+
     def test_oracle_suppresses_offline_weather(self):
         from ai_oracle import WeatherState, WeatherStrategyEngine
         oe = WeatherStrategyEngine.__new__(WeatherStrategyEngine)
@@ -470,6 +493,45 @@ class TestOracleWeatherInput(unittest.TestCase):
             {"rain_probability": 80.0, "grip_coefficient": 0.6})
         rec = oe.generate_weather_recommendation(live)
         self.assertIsNotNone(rec)
+
+
+class TestBiasCorrection(unittest.TestCase):
+    def test_bias_subtracted_after_min_samples(self):
+        e = WeatherEngine()
+        slug = "road_atlanta"
+        # Seed 6 samples of model reading +2C high vs obs
+        for _ in range(6):
+            e._bias_history.setdefault(
+                f"{slug}|m1|temp_c", deque(maxlen=200)).append(2.0)
+        snaps = [{"model": "m1", "temp_c": 22.0, "wind_kmh": 10.0}]
+        obs = {"temp_c": 20.0, "wind_kmh": 10.0}
+        e._apply_bias_correction(slug, snaps, obs)
+        # shrink = 6/16 = 0.375 -> correction ~0.75C
+        self.assertAlmostEqual(snaps[0]["temp_c"], 21.25, places=2)
+
+    def test_bias_ignored_below_min_samples(self):
+        e = WeatherEngine()
+        slug = "road_atlanta"
+        for _ in range(3):
+            e._bias_history.setdefault(
+                f"{slug}|m1|temp_c", deque(maxlen=200)).append(5.0)
+        snaps = [{"model": "m1", "temp_c": 22.0}]
+        e._apply_bias_correction(slug, snaps, {"temp_c": 20.0})
+        self.assertEqual(snaps[0]["temp_c"], 22.0)
+
+    def test_weights_track_multiple_variables(self):
+        e = WeatherEngine()
+        slug = "road_atlanta"
+        snaps = [{"model": "m1", "temp_c": 22.0, "wind_kmh": 10.0,
+                  "dewpoint_c": 10.0, "rh_pct": 50.0, "pressure_hpa": 1015.0}]
+        obs = {"temp_c": 20.0, "wind_kmh": 12.0, "dewpoint_c": 9.0,
+               "rh_pct": 55.0, "pressure_hpa": 1014.0}
+        for _ in range(4):
+            e._update_weights(slug, snaps, obs)
+        self.assertIn("m1", e._weights.get(slug, {}))
+        # per-variable error keys exist
+        self.assertTrue(e._err_history.get(f"{slug}|m1|temp_c"))
+        self.assertTrue(e._err_history.get(f"{slug}|m1|wind_kmh"))
 
 
 class TestDSTSafety(unittest.TestCase):

@@ -50,15 +50,40 @@
 - **UI**: explicit `LIVE`/`STALE`/`OFFLINE`/`MANUAL`/`NO DATA` state label,
   "N models agreeing" rain-vote label, 15-min nowcast strip + hourly strip
   (both from NOW), `ALERTS ?`/`STALE` badges.
+- **Per-value provenance (Tier 3)**: every consensus field now carries a
+  model spread (`min–max`) and confidence-with-reason; the UI shows source
+  (`model`/`obs`/`station`/`manual`), data age, and per-variable
+  HIGH/MEDIUM/LOW confidence with the spread that produced it. Obs rows
+  are tagged `·PWS` when they come from the trackside station.
 - **Docs**: `docs/WEATHER.md` — sources, derivations, units, known limits,
   station adapter, race-morning checklist.
+
+### Added (Tier 2/3, continued)
+- **Per-variable bias correction**: signed forecast-vs-observed error is
+  tracked per model per variable (temp, dewpoint, wind, RH, pressure) and
+  subtracted from "now" values once ≥5 samples exist, with shrinkage and
+  outlier rejection (>100 unit error discarded).
+- **Per-variable model weights**: MAE is now averaged across all observed
+  variables (was temperature-only).
+- **Weight persistence across restarts**: `weather_model_weights` is loaded
+  at engine startup (was: reset to equal weights every boot).
+- **Track-temp calibration**: manual IR readings are paired with model
+  estimates; a median offset (≥3 pairs) calibrates future estimates and is
+  flagged `track_temp_calibrated`.
+- **Venue-local times**: alert/obs timestamps render in the venue's
+  timezone, not the browser's. Head/crosswind respects the wind unit
+  toggle (km/h or mph).
 
 ### Known limits (honest)
 - Point precipitation timing remains uncertain — no free model predicts
   pop-up storms precisely; nowcast + NWS alerts are the best signals.
-- Track temperature is an estimate; manual IR readings override 20 min.
+- Track temperature is an estimate until calibrated by IR readings.
 - `venues.heading_deg` is NULL for both venues — head/crosswind hidden
   until crew enters real paddock headings.
-- Per-variable/per-lead-time bias history and SQLite persistence are
-  future work; current weights use temperature error only.
+- Bias/weight history lives in process memory; `weather_model_weights`
+  persists weights, but per-variable error deques restart empty (they
+  rebuild within a race day). SQLite persistence is future work.
 - Radar remains `tiles_only` — no storm-motion ETA is claimed.
+- Multi-model single-call batching was evaluated: Open-Meteo does not
+  support model-suffixed `current` variables, so per-model calls (now
+  parallel) remain the correct design.

@@ -19,8 +19,14 @@ the web app reads `weather_current` from Supabase.
 ## How key values are derived
 
 - **Consensus**: weighted mean across models; weights = inverse rolling
-  MAE vs observations, persisted hourly to `weather_model_weights`
-  (per venue). Confidence = model agreement (spread).
+  MAE vs observations across temp/dewpoint/wind/RH/pressure, persisted
+  hourly to `weather_model_weights` (per venue) and **reloaded on startup**.
+  Confidence = model agreement (spread).
+- **Bias correction**: signed per-model per-variable errors vs observations
+  are tracked; once ≥5 samples exist the shrunk bias is subtracted from
+  "now" values (hourly arrays stay raw). Outliers >100 units discarded.
+- **Track-temp calibration**: each manual IR reading is paired with the
+  model estimate; the median offset (≥3 pairs) calibrates future estimates.
 - **Rain call (60 min)**: majority vote of models with `rain_prob_60max ≥ 50`.
   The **probability** shown is `rain_prob_60_pct` — a real weighted mean of
   per-model probabilities, *not* the yes/no vote.
