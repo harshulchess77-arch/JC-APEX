@@ -11,7 +11,6 @@ import { PasscodeAuthProvider } from '@/lib/PasscodeAuthContext';
 import Landing from './pages/landings';
 import RoleSelect from './pages/RoleSelect';
 import PrivacyPolicy from './pages/PrivacyPolicy';
-import CommandCenter from './pages/CommandCenter';
 import PitCenter from './pages/PitCenter';
 import DriverHUD from './pages/DriverHUD';
 import RaceDirector from './pages/RaceDirector';
