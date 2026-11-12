@@ -1,10 +1,29 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { supabase } from '@/lib/supabaseClient';
-import { telemetryService } from '@/services/telemetryService';
 import { logger } from '@/utils/logger';
 import { ZERO_TELEMETRY } from '@/lib/constants';
+import { applyTelemetryRow } from './telemetry-ingest';
 
+const INITIAL_LOAD_LIMIT = 50;
+const FALLBACK_POLL_MS = 3000;
+
+/**
+ * Live telemetry via Supabase Realtime + REST.
+ *
+ * - On enable: fetches the latest INITIAL_LOAD_LIMIT rows so every device
+ *   immediately shows current gauges and recent chart history.
+ * - Subscribes to postgres_changes INSERT on telemetry_logs for live push.
+ * - Fallback: polls for rows newer than the last applied created_at every
+ *   3s, covering networks where Realtime WebSockets are blocked.
+ */
 export function useLiveTelemetry({ enabled, sessionId, setTelemetry, setHardwareData, setChartData, setTelemetryHistory, setLastUpdate, setIsConnected, setIsLive, setActiveSessionId }) {
+  const settersRef = useRef({});
+  settersRef.current = {
+    setTelemetry, setHardwareData, setChartData, setTelemetryHistory,
+    setLastUpdate, setIsConnected, setIsLive, setActiveSessionId,
+  };
+  const lastSeenRef = useRef(null);
+
   useEffect(() => {
     // If hook disabled, DO NOT subscribe to Supabase Realtime
     if (!enabled) {
@@ -14,6 +33,61 @@ export function useLiveTelemetry({ enabled, sessionId, setTelemetry, setHardware
     // Initialize to zero baseline when starting Live Hardware Mode
     setTelemetry(ZERO_TELEMETRY);
     setIsLive(false);
+    lastSeenRef.current = null;
+
+    const apply = (row) => {
+      applyTelemetryRow(row, settersRef.current);
+      const ts = row?.created_at;
+      if (ts && (!lastSeenRef.current || ts > lastSeenRef.current)) {
+        lastSeenRef.current = ts;
+      }
+    };
+
+    let cancelled = false;
+
+    // --- Initial load: latest 50 rows (oldest -> newest so charts build up) ---
+    (async () => {
+      try {
+        let query = supabase
+          .from('telemetry_logs')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(INITIAL_LOAD_LIMIT);
+        if (sessionId) query = query.eq('session_id', sessionId);
+        const { data, error } = await query;
+        if (cancelled || error || !data?.length) return;
+        // Apply newest first for gauge state, then replay oldest->newest for history/charts
+        apply(data[0]);
+        [...data].reverse().slice(0, -1).forEach((row) => {
+          applyTelemetryRow(row, settersRef.current);
+          const ts = row?.created_at;
+          if (ts && (!lastSeenRef.current || ts > lastSeenRef.current)) lastSeenRef.current = ts;
+        });
+        logger.log('[useTelemetry] Initial load applied', data.length, 'rows');
+      } catch (err) {
+        logger.warn('[useTelemetry] Initial load failed:', err?.message || err);
+      }
+    })();
+
+    // --- Fallback poll: newest row every 3s (covers blocked WebSockets) ---
+    const pollTimer = setInterval(async () => {
+      try {
+        let query = supabase
+          .from('telemetry_logs')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(1);
+        if (sessionId) query = query.eq('session_id', sessionId);
+        const { data, error } = await query;
+        if (cancelled || error || !data?.length) return;
+        const row = data[0];
+        if (!lastSeenRef.current || row.created_at > lastSeenRef.current) {
+          apply(row);
+        }
+      } catch (err) {
+        logger.debug?.('[useTelemetry] Fallback poll failed:', err?.message || err);
+      }
+    }, FALLBACK_POLL_MS);
 
     // Subscribe to Supabase Realtime postgres_changes on telemetry_logs
     // Use unique channel name per instance to avoid collisions
@@ -30,97 +104,7 @@ export function useLiveTelemetry({ enabled, sessionId, setTelemetry, setHardware
         },
         (payload) => {
           logger.log('[useTelemetry] Received payload:', payload);
-          const data = payload.new;
-
-          // Parse live hardware fields with defensive numeric fallbacks
-          // Support both legacy (current, voltage, power, speed_hall, speed_gps) and new (amps, volts, watts, speed_h, speed_g) field names
-          const currentVal = Number(data?.amps ?? data?.current ?? 0);
-          const voltageVal = Number(data?.volts ?? data?.voltage ?? 0);
-          const powerVal = Number(
-            data?.watts ?? data?.power ?? (currentVal * voltageVal)
-          );
-          const speedHallVal = Number(data?.speed_h ?? data?.speed_hall ?? 0);
-          const speedGpsVal = Number(data?.speed_g ?? data?.speed_gps ?? 0);
-          // Live vehicle speed: prefer Hall sensor, fall back to GPS speed
-          const speedVal = speedHallVal > 0 ? speedHallVal : speedGpsVal;
-          const latVal = Number(data?.latitude ?? data?.lat ?? 0);
-          const lngVal = Number(data?.longitude ?? data?.lng ?? 0);
-          const satsVal = Number(data?.sats ?? 0);
-          const rssiVal = Number(data?.rssi ?? -80);
-          const snrVal = Number(data?.snr ?? 0);
-          const gpsFix = latVal !== 0 && lngVal !== 0 && Math.abs(latVal) <= 90 && Math.abs(lngVal) <= 180 && satsVal >= 4;
-
-          // 48V Li-ion pack estimation: ~42.0V (0%) to ~54.6V (100%)
-          const batteryPct = telemetryService.calculateBatteryPercentage(voltageVal);
-
-          setHardwareData({
-            current: currentVal,
-            voltage: voltageVal,
-            power: powerVal,
-            speedHall: speedHallVal,
-            speedGps: speedGpsVal,
-            speed: speedVal,
-            latitude: latVal,
-            longitude: lngVal,
-            sats: satsVal,
-            gpsFix: gpsFix,
-            rssi: rssiVal,
-            snr: snrVal,
-            packetId: data?.packet_id ?? data?.id,
-            timestamp: data?.created_at,
-            sessionId: data?.session_id,
-          });
-
-          // Live incoming hardware updates metrics from baseline
-          // Note: lap, temp, raceTime are not available from hardware - show null for "--" display
-          setTelemetry(prev => ({
-            ...prev,
-            current: currentVal,
-            voltage: voltageVal,
-            power: powerVal,
-            speed: speedVal,
-            speed_hall: speedHallVal,
-            speed_gps: speedGpsVal,
-            latitude: latVal,
-            longitude: lngVal,
-            gpsFix: gpsFix,
-            sats: satsVal,
-            battery: batteryPct > 0 ? batteryPct : (voltageVal === 0 ? 0 : prev.battery),
-            efficiency: telemetryService.calculateEfficiency(speedVal),
-            temp: null, // Not from hardware
-            lap: null,  // Not from hardware
-            raceTime: null, // Not from hardware
-          }));
-
-          setActiveSessionId(data?.session_id);
-          const now = new Date();
-          setLastUpdate(now);
-          setIsConnected(true);
-          setIsLive(true);
-
-          // Update chartData with live hardware point
-          const timeStr = now.toLocaleTimeString([], { minute: '2-digit', second: '2-digit' });
-          setChartData(prev => {
-            const next = [...prev, {
-              time: timeStr,
-              current: currentVal,
-              voltage: voltageVal,
-              power: powerVal,
-              speed: speedVal,
-              speed_hall: speedHallVal,
-              speed_gps: speedGpsVal,
-              battery: batteryPct,
-              temp: 0,
-              efficiency: telemetryService.calculateEfficiency(speedVal),
-            }];
-            return next.length > 200 ? next.slice(-200) : next;
-          });
-
-          // Cap telemetry history
-          setTelemetryHistory(prev => {
-            const newHistory = [...prev, data];
-            return newHistory.length > 200 ? newHistory.slice(-200) : newHistory;
-          });
+          apply(payload.new);
         }
       )
       .subscribe((status) => {
@@ -135,7 +119,9 @@ export function useLiveTelemetry({ enabled, sessionId, setTelemetry, setHardware
       });
 
     return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
       supabase.removeChannel(channel);
     };
-  }, [enabled, sessionId, setTelemetry, setHardwareData, setChartData, setTelemetryHistory, setLastUpdate, setIsConnected, setIsLive, setActiveSessionId]);
+  }, [enabled, sessionId]);
 }

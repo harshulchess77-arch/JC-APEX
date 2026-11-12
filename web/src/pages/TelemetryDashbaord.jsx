@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, Activity, Zap, Battery, Gauge, Radio, Signal } from 'lucide-react';
 import { AreaChart, Area, LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip, ReferenceLine } from 'recharts';
 import { useTelemetry } from '../hooks/useTelemetry';
+import SerialControls from '../components/common/SerialControls';
 
 const tip = { contentStyle: { background: '#08090C', border: '1px solid rgba(255,255,255,0.06)', fontSize: 10, borderRadius: 4 }, labelStyle: { color: '#fff' } };
 
@@ -98,6 +99,8 @@ export default function TelemetryDashboard() {
           <span className="font-display font-black text-sm tracking-widest text-white">TELEMETRY DASHBOARD</span>
         </div>
         <div className="flex items-center gap-3 text-[8px] font-mono">
+          {/* Web Serial gateway controls (laptop with USB receiver only) */}
+          <SerialControls />
           {/* Mode Status Chip */}
           <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded border text-[8px] font-mono font-bold tracking-widest ${
             isDemoMode

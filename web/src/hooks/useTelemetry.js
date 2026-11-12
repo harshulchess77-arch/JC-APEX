@@ -3,6 +3,8 @@ import { usePasscodeAuth } from '@/lib/PasscodeAuthContext';
 import { ZERO_TELEMETRY } from '@/lib/constants';
 import { useDemoTelemetry } from './telemetry/telemetry-demo';
 import { useLiveTelemetry } from './telemetry/telemetry-live';
+import { useBridgeTelemetry } from './telemetry/telemetry-bridge';
+import { useSerialGatewayFeed } from './telemetry/telemetry-serial';
 import { useTelemetryWatchdog } from './telemetry/telemetry-watchdog';
 import { useTelemetryAlerts, useSessionData } from './telemetry/telemetry-utils';
 
@@ -87,10 +89,37 @@ export function useTelemetry(sessionId = null, enabled = true, options = {}) {
     setOracleMessages,
   });
 
-  // Live hardware telemetry
+  // Live hardware telemetry via Supabase Realtime + initial load + fallback poll
   useLiveTelemetry({
     enabled: enabled && !isDemoMode,
     sessionId,
+    setTelemetry,
+    setHardwareData,
+    setChartData,
+    setTelemetryHistory,
+    setLastUpdate,
+    setIsConnected,
+    setIsLive,
+    setActiveSessionId,
+  });
+
+  // Optional local Flask bridge (only active when VITE_BRIDGE_URL is set)
+  useBridgeTelemetry({
+    enabled: enabled && !isDemoMode,
+    sessionId,
+    setTelemetry,
+    setHardwareData,
+    setChartData,
+    setTelemetryHistory,
+    setLastUpdate,
+    setIsConnected,
+    setIsLive,
+    setActiveSessionId,
+  });
+
+  // Zero-latency local feed when this browser is the USB gateway laptop
+  useSerialGatewayFeed({
+    enabled: enabled && !isDemoMode,
     setTelemetry,
     setHardwareData,
     setChartData,

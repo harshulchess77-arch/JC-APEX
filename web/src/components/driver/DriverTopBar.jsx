@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { LogOut, LayoutDashboard, Flag } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { FLAG_CFG } from './FlagConfig';
+import SerialControls from '../common/SerialControls';
 
 /**
  * DriverTopBar - Top navigation bar for Driver HUD
@@ -61,6 +62,7 @@ export default function DriverTopBar({
         </AnimatePresence>
       </div>
       <div className="flex items-center gap-4 text-[8px] font-mono">
+        <SerialControls />
         {/* Mode Status Chip */}
         <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded border text-[8px] font-mono font-bold tracking-widest ${
           isDemoMode
