@@ -147,6 +147,10 @@ export function WeatherProvider({ children }) {
     // engine extras
     rainCall: raw.rain_call || null,
     rainVotes: cons.rain_votes || null,
+    nowcastEtaMin: raw.rain_call?.nowcast_eta_min ?? null,
+    nowcastProb60: raw.rain_call?.nowcast_prob_60max ?? null,
+    dryWindowMin: raw.rain_call?.nowcast_dry_window_min ?? null,
+    min15Strip: raw.min15_strip || null,
     hourlyRainProb: raw.hourly_rain_prob || null,
     confidence: raw.confidence || {},
     alerts: raw.alerts || [],

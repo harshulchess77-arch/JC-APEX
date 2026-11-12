@@ -125,7 +125,7 @@ export default function WeatherStrip() {
             </span>
           )}
           <span style={{ color: ageColor }} title={w.source === 'none' ? 'No data' : `source: ${w.source}`}>
-            {w.offline ? 'OFFLINE' : `upd ${ageLabel(w.ageSeconds)}${w.stale ? ' STALE' : ''}`}
+            {w.offline ? 'OFFLINE' : w.manualOverride?.active ? 'MANUAL' : w.stale ? `STALE ${ageLabel(w.ageSeconds)}` : w.ageSeconds != null ? `LIVE ${ageLabel(w.ageSeconds)}` : 'NO DATA'}
           </span>
           <button onClick={() => setUnits({ temp: units.temp === 'C' ? 'F' : 'C', wind: units.wind === 'kmh' ? 'mph' : 'kmh' })}
             className="px-1.5 py-0.5 rounded border border-white/[0.08] text-white/40 hover:text-white/70 tracking-wider">
@@ -149,12 +149,26 @@ export default function WeatherStrip() {
               {w.rainCall?.next_60min == null ? '—' : w.rainCall.next_60min ? 'RAIN LIKELY' : 'DRY'}
             </div>
             <div className="text-[9px] font-mono text-white/40 mt-0.5">
-              {w.rainCall?.votes || ''} models · {rainConf} conf
+              {w.rainVotes ? `${w.rainVotes} models agreeing` : ''}
+              {w.rainCall?.votes ? ` · vote ${w.rainCall.votes}` : ''}
+              {rainConf !== 'NONE' && ` · ${rainConf} conf`}
               {w.rainCall?.eta_min != null && ` · ETA ~${w.rainCall.eta_min}m`}
+              {w.nowcastEtaMin != null && ` · now ~${w.nowcastEtaMin}m`}
+              {w.dryWindowMin != null && w.dryWindowMin > 0 && ` · dry ≥${w.dryWindowMin}m`}
             </div>
-            {/* 24h hourly strip */}
+            {/* 15-min nowcast strip (3 h, starts NOW) then hourly */}
+            {w.min15Strip?.length > 0 && (
+              <div className="flex gap-px mt-2 h-4 items-end" title="15-min precipitation probability, next 3h">
+                {w.min15Strip.map((s, i) => (
+                  <div key={i} className="flex-1 rounded-sm"
+                    style={{ height: `${Math.max(8, (s.prob_pct || 0) * 0.32)}px`,
+                             background: (s.prob_pct || 0) >= 50 ? '#FF1E42' : (s.prob_pct || 0) >= 25 ? '#FFB300' : 'rgba(255,255,255,0.12)' }}
+                    title={`${s.time}: ${s.prob_pct ?? '—'}%`} />
+                ))}
+              </div>
+            )}
             {w.hourlyRainProb && (
-              <div className="flex gap-px mt-2 h-4 items-end">
+              <div className="flex gap-px mt-1 h-4 items-end" title="Hourly precipitation probability, next 24h from now">
                 {w.hourlyRainProb.slice(0, 12).map((p, i) => (
                   <div key={i} className="flex-1 rounded-sm"
                     style={{ height: `${Math.max(8, (p || 0) * 0.32)}px`,

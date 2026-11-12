@@ -282,6 +282,9 @@ class UnifiedTelemetryBridge:
             "weather_stale": stale,
             "weather_rain_eta_min": rain.get("eta_min"),
             "weather_rain_confidence": rain.get("confidence"),
+            "weather_nowcast_eta_min": rain.get("nowcast_eta_min"),
+            "weather_nowcast_prob_pct": rain.get("nowcast_prob_60max"),
+            "weather_dry_window_min": rain.get("nowcast_dry_window_min"),
         }
 
     def process_line(self, raw_line):

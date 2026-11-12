@@ -77,6 +77,9 @@ CURRENT_VARS = [
     "cape", "lifted_index", "shortwave_radiation", "soil_temperature_0cm",
 ]
 HOURLY_VARS = ["precipitation_probability", "precipitation", "temperature_2m"]
+# 15-minute nowcast — verified live: minutely_15 supports
+# precipitation_probability + precipitation (180 slots = 45 h).
+MINUTELY_15_VARS = ["precipitation_probability", "precipitation"]
 
 FALLBACK_VENUES = {
     "road_atlanta": {
@@ -222,6 +225,8 @@ class WeatherEngine:
             "models": model,
             "current": ",".join(CURRENT_VARS),
             "hourly": ",".join(HOURLY_VARS),
+            "minutely_15": ",".join(MINUTELY_15_VARS),
+            "forecast_minutely_15": 180,
             "forecast_days": 2,
             "timezone": venue.get("timezone") or "auto",
             "wind_speed_unit": "kmh",
@@ -245,6 +250,7 @@ class WeatherEngine:
             return None
         cur = data.get("current") or {}
         hourly = data.get("hourly") or {}
+        min15 = data.get("minutely_15") or {}
         all_times = hourly.get("time") or []
         all_probs = hourly.get("precipitation_probability") or []
         all_rain_mm = hourly.get("precipitation") or []
@@ -255,6 +261,30 @@ class WeatherEngine:
         times = all_times[start:start + 24]
         probs = all_probs[start:start + 24]
         rain_mm = all_rain_mm[start:start + 24]
+        # ---- 15-minute nowcast window (first 3 h = 12 slots) ----
+        m_times = min15.get("time") or []
+        m_probs = min15.get("precipitation_probability") or []
+        m_start = self._hourly_start_index(m_times, venue.get("timezone"),
+                                           now_utc)
+        m_probs_w = m_probs[m_start:m_start + 12]
+        m_times_w = m_times[m_start:m_start + 12]
+        nowcast_prob_60 = None
+        nowcast_eta = None
+        for j, p in enumerate(m_probs_w[:4]):      # 4 x 15 min = 60 min
+            pv = _f(p)
+            if pv is None:
+                continue
+            nowcast_prob_60 = pv if nowcast_prob_60 is None \
+                else max(nowcast_prob_60, pv)
+            if nowcast_eta is None and pv >= 50:
+                nowcast_eta = j * 15
+        # dry window: consecutive slots from now with prob < 30%
+        dry_window = 0
+        for p in m_probs_w:
+            pv = _f(p)
+            if pv is None or pv >= 30:
+                break
+            dry_window += 15
         # Next-60-min max rain probability + ETA, hourly granularity.
         # First slot covers the remainder of the current hour.
         rain_prob_60 = None
@@ -275,6 +305,11 @@ class WeatherEngine:
             "rain_prob_pct": _f(cur.get("precipitation_probability")),
             "rain_prob_60max": rain_prob_60,
             "rain_eta_min": rain_eta,
+            "nowcast_prob_60max": nowcast_prob_60,
+            "nowcast_eta_min": nowcast_eta,
+            "nowcast_dry_window_min": dry_window or None,
+            "min15_times": m_times_w,
+            "min15_probs": m_probs_w,
             "precip_mm": _f(cur.get("precipitation")),
             "weather_code": _f(cur.get("weather_code")),
             "pressure_hpa": _f(cur.get("pressure_msl")),
@@ -356,6 +391,18 @@ class WeatherEngine:
         # model's rain_prob_60max (a genuine %, NOT the yes/no vote).
         consensus["rain_prob_60_pct"] = self._weighted_mean(
             [(s.get("rain_prob_60max"), w(s["model"])) for s in snaps])
+        # 15-min nowcast consensus: best (max) prob + earliest ETA across
+        # models — used for "rain in ~N min" at sub-hourly resolution.
+        nc_probs = [(_f(s.get("nowcast_prob_60max")), w(s["model"]))
+                    for s in snaps]
+        consensus["nowcast_prob_60max"] = self._weighted_mean(nc_probs)
+        nc_etas = [s.get("nowcast_eta_min") for s in snaps
+                   if s.get("nowcast_eta_min") is not None]
+        consensus["nowcast_eta_min"] = min(nc_etas) if nc_etas else None
+        dry = [s.get("nowcast_dry_window_min") for s in snaps
+               if s.get("nowcast_dry_window_min")]
+        consensus["nowcast_dry_window_min"] = (
+            sorted(dry)[len(dry) // 2] if dry else None)
         etas = [s.get("rain_eta_min") for s in snaps if s.get("rain_eta_min") is not None]
         consensus["rain_eta_min"] = min(etas) if etas else None
         # Ensemble-ish hourly rain probability = mean across models
@@ -370,6 +417,34 @@ class WeatherEngine:
         consensus["hourly_rain_prob"] = hourly_probs
         return {"values": consensus, "confidence": confidence,
                 "models_used": [s["model"] for s in snaps]}
+
+    @staticmethod
+    def _min15_consensus(snaps: List[Dict[str, Any]], weight_fn) -> List[Dict]:
+        """Per-slot consensus of the 15-minute nowcast strip (first 3 h).
+        Returns [{time, prob_pct}] aligned to the first model's times."""
+        base_times = next((s.get("min15_times") for s in snaps
+                           if s.get("min15_times")), [])
+        out = []
+        for i, t in enumerate(base_times[:12]):
+            vals = []
+            for s in snaps:
+                probs = s.get("min15_probs") or []
+                st = s.get("min15_times") or []
+                # align by timestamp when possible
+                idx = i
+                if st and t in st:
+                    idx = st.index(t)
+                if idx < len(probs):
+                    pv = _f(probs[idx])
+                    if pv is not None:
+                        vals.append((pv, weight_fn(s["model"]) or 1.0))
+            num = den = 0.0
+            for v, wt in vals:
+                num += v * wt
+                den += wt
+            out.append({"time": t,
+                        "prob_pct": round(num / den, 1) if den else None})
+        return out
 
     # --------------------------------------------------------- track temp ----
     @staticmethod
@@ -810,11 +885,14 @@ class WeatherEngine:
         if now < self._next_attempt.get(slug, 0):
             return self._status_wrap(slug, self._last_good.get(slug))
 
+        # Fetch all models concurrently — was 6 sequential requests/venue
+        # (~30 s worst case). ThreadPoolExecutor cuts this to ~one timeout.
+        from concurrent.futures import ThreadPoolExecutor
         snaps = []
-        for model in MODELS:
-            s = self._fetch_model(venue, model)
-            if s:
-                snaps.append(s)
+        with ThreadPoolExecutor(max_workers=len(MODELS)) as ex:
+            for s in ex.map(lambda m: self._fetch_model(venue, m), MODELS):
+                if s:
+                    snaps.append(s)
 
         if not snaps:
             self._next_attempt[slug] = now + self._backoff.get(slug, 10)
@@ -828,6 +906,15 @@ class WeatherEngine:
         track = self.estimate_track_temp(cons["values"], venue)
         alerts = self._fetch_alerts(venue)
         obs = self._fetch_obs(venue)
+        # Trackside station (optional, WEATHER_STATION env) is the PRIMARY
+        # observed source when fresh; NWS station obs remain as fallback.
+        station_obs = None
+        try:
+            from station_adapter import fetch_station_obs
+            station_obs = fetch_station_obs()
+        except Exception:
+            station_obs = None
+        primary_obs = station_obs or obs
         radar = self._fetch_radar(venue)
         lightning = self.lightning_risk(cons["values"], radar)
         manual = self._fetch_manual(venue)
@@ -848,25 +935,25 @@ class WeatherEngine:
             if manual.get("track_state"):
                 values["track_state"] = manual["track_state"]
 
-        # Obs deltas (model vs station)
+        # Obs deltas (model vs station — trackside PWS wins when present)
         obs_block = None
-        if obs:
-            obs_block = dict(obs)
+        if primary_obs:
+            obs_block = dict(primary_obs)
             obs_block["delta_temp_c"] = (
-                round(values["temp_c"] - obs["temp_c"], 1)
-                if values.get("temp_c") is not None and obs.get("temp_c") is not None
+                round(values["temp_c"] - primary_obs["temp_c"], 1)
+                if values.get("temp_c") is not None and primary_obs.get("temp_c") is not None
                 else None)
             obs_block["delta_wind_kmh"] = (
-                round((values.get("wind_kmh") or 0) - (obs.get("wind_kmh") or 0), 1)
-                if values.get("wind_kmh") is not None and obs.get("wind_kmh") is not None
+                round((values.get("wind_kmh") or 0) - (primary_obs.get("wind_kmh") or 0), 1)
+                if values.get("wind_kmh") is not None and primary_obs.get("wind_kmh") is not None
                 else None)
             if values.get("wind_dir_deg") is not None \
-                    and obs.get("wind_dir_deg") is not None:
+                    and primary_obs.get("wind_dir_deg") is not None:
                 obs_block["delta_wind_dir_deg"] = round(
                     self._dir_delta(values["wind_dir_deg"],
-                                    obs["wind_dir_deg"]), 1)
+                                    primary_obs["wind_dir_deg"]), 1)
 
-        self._update_weights(slug, snaps, obs)
+        self._update_weights(slug, snaps, primary_obs)
 
         payload = {
             "venue": {k: venue[k] for k in
@@ -874,7 +961,8 @@ class WeatherEngine:
                        "heading_deg", "timezone", "notes")},
             "models": {s["model"]: {k: v for k, v in s.items()
                                     if k not in ("hourly_times", "hourly_rain_prob",
-                                                 "hourly_rain_mm")}
+                                                 "hourly_rain_mm", "min15_times",
+                                                 "min15_probs")}
                        for s in snaps},
             "consensus": values,
             "confidence": cons["confidence"],
@@ -882,9 +970,16 @@ class WeatherEngine:
                 "next_60min": cons["values"].get("rain_call_60"),
                 "votes": cons["values"].get("rain_votes"),
                 "eta_min": cons["values"].get("rain_eta_min"),
+                "nowcast_prob_60max": cons["values"].get("nowcast_prob_60max"),
+                "nowcast_eta_min": cons["values"].get("nowcast_eta_min"),
+                "nowcast_dry_window_min": cons["values"].get(
+                    "nowcast_dry_window_min"),
                 "confidence": self._confidence(
                     [s.get("rain_prob_60max") for s in snaps], (20, 40)),
             },
+            # 15-min strip for the UI: consensus across models per slot
+            "min15_strip": self._min15_consensus(
+                snaps, lambda m: self._weights.get(slug, {}).get(m, 1.0)),
             "hourly_rain_prob": cons["values"].get("hourly_rain_prob"),
             # provider valid-time of first hourly slot (vs fetched_at wall clock)
             "forecast_valid_from": next(
@@ -896,6 +991,8 @@ class WeatherEngine:
             "lightning": lightning,
             "radar": radar,
             "obs": obs_block,
+            "nws_obs": obs,          # NWS fallback obs (may be None)
+            "station_obs": station_obs,  # trackside PWS when enabled
             "manual_override": {
                 "active": manual_active,
                 "age_min": round((now - manual["_ts"]) / 60.0, 1) if manual else None,
