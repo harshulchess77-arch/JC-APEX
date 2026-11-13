@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { CheckCircle2 } from 'lucide-react';
 import { useRealtimeTelemetry, COMMAND_STATUS } from '@/hooks/useRealtimeTelemetry';
+import { usePasscodeAuth } from '@/lib/PasscodeAuthContext';
 
 // F1-style color configurations for command categories
 const COMMAND_CATEGORY_COLORS = {
@@ -57,7 +58,12 @@ const getCommandCategory = (commandText) => {
 };
 
 export default function GlobalCommandOverlay() {
-  const { incomingCommands, sendAck } = useRealtimeTelemetry('driver');
+  // This overlay is mounted on EVERY page. Only a driver-role session may
+  // consume commands — otherwise the pit wall pops the directive banner and
+  // can ack commands meant for the driver.
+  const { role, userRole } = usePasscodeAuth();
+  const effectiveRole = (userRole || role) === 'driver' ? 'driver' : 'pit';
+  const { incomingCommands, sendAck } = useRealtimeTelemetry(effectiveRole);
   const [visible, setVisible] = useState(false);
   const [ackTimeoutId, setAckTimeoutId] = useState(null);
 
@@ -96,7 +102,7 @@ export default function GlobalCommandOverlay() {
 
   return (
     <AnimatePresence>
-      {visible && activeCmd && activeCmd.status !== COMMAND_STATUS.ACKNOWLEDGED && (
+      {effectiveRole === 'driver' && visible && activeCmd && activeCmd.status !== COMMAND_STATUS.ACKNOWLEDGED && (
         <motion.div
           initial={{ opacity: 0, y: -100 }}
           animate={{ opacity: 1, y: 0 }}
