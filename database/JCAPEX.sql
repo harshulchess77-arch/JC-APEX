@@ -768,6 +768,12 @@ CREATE TABLE IF NOT EXISTS public.venues (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Drift guard: DBs where venues predates the weather migration lack these
+-- columns (CREATE TABLE IF NOT EXISTS skips existing tables).
+ALTER TABLE public.venues
+    ADD COLUMN IF NOT EXISTS radar_sites  JSONB NOT NULL DEFAULT '[]',
+    ADD COLUMN IF NOT EXISTS obs_stations JSONB NOT NULL DEFAULT '[]';
+
 ALTER TABLE public.venues ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "venues_select_all" ON public.venues;
 CREATE POLICY "venues_select_all" ON public.venues
@@ -796,6 +802,11 @@ CREATE TABLE IF NOT EXISTS public.weather_current (
     fetched_at    TIMESTAMPTZ,
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Drift guard: weather_current may predate the weather migration and lack
+-- the source column.
+ALTER TABLE public.weather_current
+    ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'none';
 
 ALTER TABLE public.weather_current ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "weather_current_select_all" ON public.weather_current;
