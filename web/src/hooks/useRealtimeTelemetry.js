@@ -56,6 +56,9 @@ export function useRealtimeTelemetry(role = 'driver') {
   // Dedupes the same command arriving via broadcast AND the commands-table
   // INSERT (different id schemes), keyed by payload text + arrival window.
   const recentPayloadsRef = useRef(new Map());
+  // DB row ids already delivered to the driver via polling — prevents the
+  // same PENDING row re-queueing every poll interval.
+  const deliveredDbIdsRef = useRef(new Set());
 
   // Initialize connection - Use Supabase directly (skip WebSocket for demo)
   useEffect(() => {
@@ -388,7 +391,15 @@ export function useRealtimeTelemetry(role = 'driver') {
   // Broadcast strategy change (for pit)
   const broadcastStrategyChange = useCallback((mode) => {
     const modeUpper = String(mode).toUpperCase();
-    if (connectionMode === 'supabase' && channelRef.current) {
+    // Persist so drivers receive it via race_flags polling even when
+    // Realtime broadcast is unavailable.
+    if (supabase?.from) {
+      supabase.from('race_flags').update({
+        active_mode: modeUpper,
+        updated_at: new Date().toISOString(),
+      }).eq('id', 1).then(() => {}).catch(err => console.debug('[broadcastStrategyChange] DB note:', err?.message));
+    }
+    if (channelRef.current) {
       try {
         channelRef.current.send({
           type: 'broadcast',
@@ -404,6 +415,108 @@ export function useRealtimeTelemetry(role = 'driver') {
       }
     }
   }, [connectionMode]);
+
+  // --- Polling fallbacks -------------------------------------------------
+  // Realtime broadcast/postgres_changes can silently fail (publication not
+  // enabled, channel errors, mock client). These polls guarantee delivery
+  // over plain REST, which we verified works against the live project.
+
+  // Driver: pick up PENDING commands every 4s (last 90s only, so old rows
+  // don't resurrect on page load). Dedup by row id inside handleIncomingCommand.
+  useEffect(() => {
+    if (role !== 'driver' || !supabase?.from) return undefined;
+    const poll = setInterval(async () => {
+      try {
+        const since = new Date(Date.now() - 90_000).toISOString();
+        const { data, error } = await supabase
+          .from('commands')
+          .select('id,command_name,status,created_at')
+          .eq('status', 'PENDING')
+          .gte('created_at', since)
+          .order('created_at', { ascending: false })
+          .limit(10);
+        if (error || !data?.length) return;
+        data.forEach((row) => {
+          if (deliveredDbIdsRef.current.has(row.id)) return;
+          deliveredDbIdsRef.current.add(row.id);
+          if (deliveredDbIdsRef.current.size > 200) {
+            deliveredDbIdsRef.current = new Set(
+              [...deliveredDbIdsRef.current].slice(-100));
+          }
+          handleIncomingCommand({
+            id: row.id,
+            sender: 'PIT',
+            type: row.command_name,
+            payload: row.command_name,
+            status: row.status,
+            timestamp: new Date(row.created_at).getTime(),
+          });
+        });
+      } catch { /* polling is best-effort */ }
+    }, 4000);
+    return () => clearInterval(poll);
+  }, [role]);
+
+  // Pit/director: see driver ACKNOWLEDGED updates every 5s so the ack panel
+  // resolves even when driver_ack broadcast/postgres_changes is unavailable.
+  useEffect(() => {
+    if (role === 'driver' || !supabase?.from) return undefined;
+    const poll = setInterval(async () => {
+      try {
+        const { data, error } = await supabase
+          .from('commands')
+          .select('command_name,status,acknowledged_at,created_at')
+          .eq('status', 'ACKNOWLEDGED')
+          .order('created_at', { ascending: false })
+          .limit(10);
+        if (error || !data?.length) return;
+        data.forEach((row) => {
+          setCommandHistory((prev) => {
+            // Mark only the MOST RECENT unacked entry matching this command
+            // text, so duplicate commands don't all flip at once.
+            const idx = [...prev].map((c, i) => ({ c, i }))
+              .reverse()
+              .find(({ c }) => c.status !== COMMAND_STATUS.ACKNOWLEDGED &&
+                (c.payload === row.command_name || c.type === row.command_name));
+            if (!idx) return prev;
+            const next = [...prev];
+            next[idx.i] = {
+              ...next[idx.i],
+              status: COMMAND_STATUS.ACKNOWLEDGED,
+              ackedAt: new Date(row.acknowledged_at || Date.now()).getTime(),
+            };
+            return next;
+          });
+        });
+      } catch { /* polling is best-effort */ }
+    }, 5000);
+    return () => clearInterval(poll);
+  }, [role]);
+
+  // Driver: poll race_flags for flag + strategy mode every 5s so both
+  // arrive even with no Realtime at all.
+  useEffect(() => {
+    if (role !== 'driver' || !supabase?.from) return undefined;
+    const poll = setInterval(async () => {
+      try {
+        const { data, error } = await supabase
+          .from('race_flags')
+          .select('active_flag,active_mode')
+          .eq('id', 1)
+          .single();
+        if (error || !data) return;
+        if (data.active_flag) {
+          setDriverTelemetry((prev) => ({
+            ...prev, flag: String(data.active_flag).toLowerCase(),
+          }));
+        }
+        if (data.active_mode) {
+          setDriverStrategyMode(String(data.active_mode).toUpperCase());
+        }
+      } catch { /* polling is best-effort */ }
+    }, 5000);
+    return () => clearInterval(poll);
+  }, [role]);
 
   // Online/offline detection
   useEffect(() => {

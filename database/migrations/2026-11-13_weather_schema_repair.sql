@@ -15,6 +15,12 @@
 
 BEGIN;
 
+-- ------------------------------------------------- race_flags.active_mode ----
+-- Persists pit strategy mode so drivers receive it via polling even when
+-- Realtime broadcast is unavailable.
+ALTER TABLE public.race_flags
+    ADD COLUMN IF NOT EXISTS active_mode TEXT NOT NULL DEFAULT 'BALANCED';
+
 -- ------------------------------------------------- weather_current.source ----
 ALTER TABLE public.weather_current
     ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'none';

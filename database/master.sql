@@ -91,11 +91,12 @@ COMMENT ON TABLE public.commands IS 'Pit-to-driver command history with acknowle
 CREATE TABLE public.race_flags (
     id INT PRIMARY KEY DEFAULT 1,
     updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-    active_flag TEXT DEFAULT 'GREEN'
+    active_flag TEXT DEFAULT 'GREEN',
+    active_mode TEXT DEFAULT 'BALANCED'
 );
 
 -- Initialize race flags
-INSERT INTO public.race_flags (id, active_flag) VALUES (1, 'GREEN') ON CONFLICT (id) DO NOTHING;
+INSERT INTO public.race_flags (id, active_flag, active_mode) VALUES (1, 'GREEN', 'BALANCED') ON CONFLICT (id) DO NOTHING;
 
 -- Comment on table
 COMMENT ON TABLE public.race_flags IS 'Race control flag state (GREEN, YELLOW, RED, BLUE, etc.)';
