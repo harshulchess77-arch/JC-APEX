@@ -55,7 +55,7 @@ OBS_CACHE_SECONDS = 600
 MANUAL_OVERRIDE_MINUTES = 20
 REQUEST_TIMEOUT = 6
 NWS_TIMEOUT = 8
-HISTORY_EVERY_CYCLES = 5          # write weather_history every ~5 min
+HISTORY_EVERY_CYCLES = 15         # write weather_history every ~15 min (60s cycles)
 WEIGHT_PERSIST_SECONDS = 3600
 
 # Verified live 2026-11: gfs_hrrr and ncep_nbm_conus return 200;
@@ -1189,18 +1189,32 @@ class WeatherEngine:
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 })
 
+        def _post(table, rows, prefer="resolution=merge-duplicates,return=minimal"):
+            return self._session.post(
+                f"{self.supabase_url}/rest/v1/{table}",
+                headers={**headers, "Prefer": prefer},
+                json=rows, timeout=REQUEST_TIMEOUT)
+
         try:
             if current_rows:
-                self._session.post(
-                    f"{self.supabase_url}/rest/v1/weather_current",
-                    headers=headers, json=current_rows, timeout=REQUEST_TIMEOUT)
-        except requests.RequestException:
-            pass
+                res = _post("weather_current", current_rows)
+                if res.status_code >= 300:
+                    # Live schema may predate the `source` column (table was
+                    # created before the weather migration) — retry stripped.
+                    stripped = [{k: v for k, v in row.items() if k != "source"}
+                                for row in current_rows]
+                    res = _post("weather_current", stripped)
+                if res.status_code >= 300:
+                    print(f"[WEATHER] weather_current upsert failed: "
+                          f"HTTP {res.status_code} {res.text[:200]}")
+        except requests.RequestException as e:
+            print(f"[WEATHER] weather_current upsert error: {e}")
         try:
             if history_rows:
-                self._session.post(
-                    f"{self.supabase_url}/rest/v1/weather_history",
-                    headers={**headers, "Prefer": "return=minimal"},
-                    json=history_rows, timeout=REQUEST_TIMEOUT)
-        except requests.RequestException:
-            pass
+                res = _post("weather_history", history_rows,
+                            prefer="return=minimal")
+                if res.status_code >= 300:
+                    print(f"[WEATHER] weather_history insert failed: "
+                          f"HTTP {res.status_code} {res.text[:200]}")
+        except requests.RequestException as e:
+            print(f"[WEATHER] weather_history insert error: {e}")
