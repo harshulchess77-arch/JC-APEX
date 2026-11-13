@@ -217,3 +217,29 @@
 body {
   padding-bottom: 20px;
 }
+
+/* ============================================================================
+   MOBILE-NATIVE BASELINE
+   Platform-layer fixes so the app feels installed, not embedded.
+   ============================================================================ */
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
+/* iOS zooms the page when a focused input is under 16px — fix the cause,
+   never disable zoom. */
+@media (pointer: coarse) {
+  input, textarea, select {
+    font-size: 16px;
+  }
+}
+
+/* Instant tap feedback + no long-press callout on controls */
+button, a, [role="button"], select {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}

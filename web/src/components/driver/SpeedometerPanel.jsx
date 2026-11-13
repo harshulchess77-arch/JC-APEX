@@ -39,7 +39,7 @@ export default function SpeedometerPanel({
   safeRaceTime,
 }) {
   return (
-    <div className={`flex-1 flex flex-col items-center justify-center relative bg-[#08090C] ${focusMode ? 'p-8' : 'p-4 md:p-6'}`}>
+    <div className={`flex-1 flex flex-col items-center justify-center relative bg-[#08090C] order-first md:order-none ${focusMode ? 'p-8' : 'p-4 md:p-6'}`}>
       {/* Target Pace Lightbar */}
       <div className={`w-full max-w-md mb-4 ${focusMode ? 'mb-8' : ''}`}>
         <div className="flex items-center justify-between text-[8px] font-mono text-white/30 mb-1">
@@ -60,12 +60,13 @@ export default function SpeedometerPanel({
           />
         </div>
       </div>
-      {/* Big arc dial */}
-      <div className={`relative flex items-center justify-center ${focusMode ? 'scale-125' : ''}`} style={{ width: 300, height: 260 }}>
+      {/* Big arc dial — scales down on phones, fixed 300px on desktop */}
+      <div className={`relative flex items-center justify-center ${focusMode ? 'scale-125' : ''}`}
+        style={{ width: 'min(300px, 78vw)', height: 'min(260px, 67vw)' }}>
         <BigArc value={safeSpeed} max={40} color={speedColor} />
         <div className="relative z-10 text-center mt-6">
           <div className="font-display font-black leading-none" style={{
-            fontSize: focusMode ? 120 : 80, color: speedColor,
+            fontSize: focusMode ? 120 : 'clamp(56px, 15vw, 80px)', color: speedColor,
             textShadow: speedColor === '#FF1E42' ? '0 0 30px #FF1E4260' : '0 0 30px rgba(16,185,129,0.2)'
           }}>
             {safeSpeed.toFixed(1)}
@@ -75,7 +76,7 @@ export default function SpeedometerPanel({
       </div>
 
       {/* Throttle bar */}
-      <div className="w-56 mt-2 mb-5">
+      <div className="w-56 max-w-[70vw] mt-2 mb-5">
         <div className="flex items-center justify-between text-[7px] font-mono text-white/30 mb-1">
           <span>THROTTLE INPUT</span>
           <span style={{ color: speedColor }}>{safeEfficiency.toFixed(0)}%</span>
@@ -88,7 +89,7 @@ export default function SpeedometerPanel({
 
       {/* Sub metrics - simplified in focus mode */}
       {!focusMode ? (
-        <div className="flex items-center gap-5 flex-wrap justify-center max-w-xl">
+        <div className="grid grid-cols-3 gap-x-3 gap-y-3 sm:flex sm:items-center sm:gap-5 sm:flex-wrap sm:justify-center sm:max-w-xl w-full px-2">
           {[
             { label: 'BATT',  value: `${safeBattery.toFixed(0)}%`, sub: safeBattery > 40 ? 'GOOD' : 'LOW', color: battColor },
             { label: '48V SYSTEM', value: `${safeVoltage.toFixed(1)}V`, sub: safeVoltage > 44 ? '48V NOMINAL' : '48V SAG', color: '#FF1E42' },

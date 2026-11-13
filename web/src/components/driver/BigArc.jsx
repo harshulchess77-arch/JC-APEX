@@ -23,7 +23,7 @@ export default function BigArc({ value, max, color }) {
   const needleRad = toRad(endAngle);
 
   return (
-    <svg width="300" height="260" viewBox="0 0 300 260" className="absolute inset-0">
+    <svg width="100%" height="100%" viewBox="0 0 300 260" preserveAspectRatio="xMidYMid meet" className="absolute inset-0">
       {/* Outer glow ring */}
       <circle cx={cx} cy={cy} r={r + 8} fill="none" stroke="rgba(255,255,255,0.02)" strokeWidth="1" />
       {/* Track */}

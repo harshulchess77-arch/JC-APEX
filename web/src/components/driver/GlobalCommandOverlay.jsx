@@ -108,25 +108,25 @@ export default function GlobalCommandOverlay() {
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -100 }}
           transition={{ type: 'spring', stiffness: 300, damping: 30 }}
-          className={`fixed top-0 left-0 right-0 z-[9999] p-4 border-b-4 cursor-pointer shadow-2xl transition-all ${colors.bg} ${colors.border}`}
+          className={`fixed top-0 left-0 right-0 z-[9999] p-3 sm:p-4 border-b-4 cursor-pointer shadow-2xl transition-all ${colors.bg} ${colors.border}`}
           onClick={handleAck}
         >
-          <div className="max-w-6xl mx-auto flex items-center justify-between gap-6">
-            <div className="flex items-center gap-6">
+          <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6">
+            <div className="flex items-center gap-3 sm:gap-6 min-w-0">
               {/* Category Badge */}
-              <div className={`px-3 py-1.5 rounded font-mono text-[10px] font-bold tracking-widest uppercase ${colors.btnBg} ${colors.btnText}`}>
+              <div className={`px-3 py-1.5 rounded font-mono text-[10px] font-bold tracking-widest uppercase flex-shrink-0 ${colors.btnBg} ${colors.btnText}`}>
                 {category.replace('_', ' ')}
               </div>
               
               {/* Animated Pulse Indicator */}
-              <div className={`w-4 h-4 rounded-full animate-pulse ${colors.pulse}`} />
+              <div className={`w-4 h-4 rounded-full animate-pulse flex-shrink-0 ${colors.pulse}`} />
               
               {/* Command Text */}
-              <div>
+              <div className="min-w-0">
                 <div className={`text-[11px] font-mono tracking-widest ${colors.text} uppercase font-bold mb-1`}>
                   {activeCmd.sender || 'PIT'} COMMAND DIRECTIVE
                 </div>
-                <div className={`text-2xl md:text-3xl lg:text-4xl font-display font-black tracking-wider ${colors.text}`}>
+                <div className={`text-xl sm:text-2xl md:text-3xl lg:text-4xl font-display font-black tracking-wider break-words ${colors.text}`}>
                   {cmdPayloadText}
                 </div>
               </div>
@@ -139,7 +139,7 @@ export default function GlobalCommandOverlay() {
                 e.stopPropagation();
                 handleAck();
               }}
-              className={`flex items-center gap-3 px-8 py-4 rounded-xl border-2 text-base md:text-lg font-display font-black tracking-wider shadow-2xl hover:opacity-90 active:scale-95 transition-all cursor-pointer ${colors.btnBg} ${colors.btnText} ${colors.border}`}
+              className={`flex items-center justify-center gap-3 w-full sm:w-auto px-8 py-4 rounded-xl border-2 text-base md:text-lg font-display font-black tracking-wider shadow-2xl hover:opacity-90 active:scale-95 transition-all cursor-pointer flex-shrink-0 ${colors.btnBg} ${colors.btnText} ${colors.border}`}
             >
               <CheckCircle2 className="w-6 h-6" />
               ACKNOWLEDGE

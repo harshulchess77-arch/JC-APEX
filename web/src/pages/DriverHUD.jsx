@@ -115,7 +115,7 @@ export default function DriverHUD() {
   };
 
   return (
-    <div className={`min-h-screen bg-[#08090C] text-foreground flex flex-col overflow-hidden select-none ${focusMode ? 'fullscreen' : ''}`}>
+    <div className={`h-dvh min-h-screen bg-[#08090C] text-foreground flex flex-col overflow-hidden select-none pt-[env(safe-area-inset-top)] ${focusMode ? 'fullscreen' : ''}`}>
 
       {/* Massive Fullscreen Flag Alert Overlay (Task 6) */}
       <AnimatePresence>
@@ -128,7 +128,7 @@ export default function DriverHUD() {
             className={`fixed inset-0 z-50 flex flex-col items-center justify-center p-6 text-center select-none cursor-pointer ${flagModalCfg.bg}`}
           >
             <div className="w-full max-w-4xl flex flex-col items-center">
-              <div className={`text-5xl sm:text-7xl md:text-8xl lg:text-9xl font-display font-black tracking-widest mb-4 uppercase ${flagModalCfg.text} ${flagModalCfg.pulse ? 'animate-pulse' : ''}`}>
+              <div className={`text-5xl sm:text-7xl md:text-8xl lg:text-9xl font-display font-black tracking-widest mb-4 uppercase break-words ${flagModalCfg.text} ${flagModalCfg.pulse ? 'animate-pulse' : ''}`}>
                 {flag.toUpperCase()} FLAG
               </div>
               <div className={`text-lg sm:text-2xl md:text-3xl font-mono font-bold tracking-wider mb-8 uppercase ${flagModalCfg.subText}`}>
@@ -165,7 +165,7 @@ export default function DriverHUD() {
               <div className={`text-sm md:text-base font-mono font-bold tracking-[0.3em] uppercase mb-3 ${strategyModalCfg.subText}`}>
                 PIT STRATEGY DIRECTIVE
               </div>
-              <div className={`text-6xl sm:text-8xl md:text-9xl font-display font-black tracking-widest mb-4 uppercase ${strategyModalCfg.text}`}>
+              <div className={`text-5xl sm:text-8xl md:text-9xl font-display font-black tracking-widest mb-4 uppercase break-words ${strategyModalCfg.text}`}>
                 {activeStrategy}
               </div>
               <div className={`text-lg sm:text-2xl md:text-3xl font-mono font-bold tracking-wider mb-8 uppercase ${strategyModalCfg.subText}`}>
@@ -194,7 +194,7 @@ export default function DriverHUD() {
       {/* Focus mode toggle button */}
       <button
         onClick={() => setFocusMode(!focusMode)}
-        className="fixed top-2 right-2 z-50 px-3 py-1.5 rounded bg-white/5 border border-white/10 text-white/40 hover:text-white hover:bg-white/10 text-[8px] font-mono tracking-widest transition-all"
+        className={`fixed right-2 z-50 px-3 py-2.5 md:py-1.5 rounded bg-white/5 border border-white/10 text-white/40 hover:text-white hover:bg-white/10 text-[9px] md:text-[8px] font-mono tracking-widest transition-all ${focusMode ? 'top-[calc(0.5rem+env(safe-area-inset-top))]' : 'top-[calc(2.75rem+env(safe-area-inset-top))] md:top-[calc(2.5rem+env(safe-area-inset-top))]'}`}
       >
         {focusMode ? 'EXIT FOCUS' : 'FOCUS MODE'}
       </button>

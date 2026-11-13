@@ -38,20 +38,20 @@ export default function DriverTopBar({
   const battColor = safeBattery < 40 ? '#FF1E42' : safeBattery > 60 ? '#10B981' : '#FFB300';
 
   return (
-    <div className="flex-shrink-0 flex items-center justify-between px-4 h-9 border-b border-white/[0.06] bg-[#08090C] glass">
-      <div className="flex items-center gap-3">
-        <div className="flex items-center gap-1.5">
+    <div className="flex-shrink-0 flex items-center justify-between gap-2 px-3 sm:px-4 h-10 sm:h-9 border-b border-white/[0.06] bg-[#08090C] glass">
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+        <div className="flex items-center gap-1.5 flex-shrink-0">
           <div className="w-4 h-4 bg-primary rounded-sm flex items-center justify-center">
             <span className="text-[7px] font-black text-white">JC</span>
           </div>
           <span className="font-display font-black text-sm tracking-widest text-white">APEX</span>
         </div>
         <button onClick={() => navigate('/pit')}
-          className="flex items-center gap-1 text-[8px] font-mono tracking-widest text-white/40 hover:text-white transition-colors uppercase px-1.5 py-0.5 rounded hover:bg-white/5 border border-transparent hover:border-white/10">
+          className="hidden sm:flex items-center gap-1 text-[8px] font-mono tracking-widest text-white/40 hover:text-white transition-colors uppercase px-1.5 py-0.5 rounded hover:bg-white/5 border border-transparent hover:border-white/10">
           <LayoutDashboard className="w-2.5 h-2.5" /> PIT
         </button>
         <button onClick={() => navigate('/director')}
-          className="flex items-center gap-1 text-[8px] font-mono tracking-widest text-white/40 hover:text-white transition-colors uppercase px-1.5 py-0.5 rounded hover:bg-white/5 border border-transparent hover:border-white/10">
+          className="hidden sm:flex items-center gap-1 text-[8px] font-mono tracking-widest text-white/40 hover:text-white transition-colors uppercase px-1.5 py-0.5 rounded hover:bg-white/5 border border-transparent hover:border-white/10">
           <Flag className="w-2.5 h-2.5" /> DIRECTOR
         </button>
         <AnimatePresence mode="wait">
@@ -61,8 +61,8 @@ export default function DriverTopBar({
           </motion.span>
         </AnimatePresence>
       </div>
-      <div className="flex items-center gap-4 text-[8px] font-mono">
-        <SerialControls />
+      <div className="flex items-center gap-2 sm:gap-4 text-[8px] font-mono flex-shrink-0">
+        <span className="hidden md:block"><SerialControls /></span>
         {/* Mode Status Chip */}
         <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded border text-[8px] font-mono font-bold tracking-widest ${
           isDemoMode
@@ -73,10 +73,10 @@ export default function DriverTopBar({
         }`}>
           {isDemoMode ? 'DEMO' : isLive ? 'LIVE' : 'NO SIGNAL'}
         </div>
-        <span className="text-white/25">LAP <span className="text-white/60 font-bold">#{Math.floor(safeLap)}</span></span>
+        <span className="text-white/25 hidden sm:inline">LAP <span className="text-white/60 font-bold">#{Math.floor(safeLap)}</span></span>
         <span className="text-[#FF1E42] font-bold tracking-widest">{timeString}</span>
-        <span style={{ color: battColor }} className="font-bold">{safeBattery < 40 ? 'CONSERVE' : safeBattery > 60 ? 'BALANCED' : 'NOMINAL'}</span>
-        <span className="text-white/15">GHOST-LINK™</span>
+        <span style={{ color: battColor }} className="font-bold hidden sm:inline">{safeBattery < 40 ? 'CONSERVE' : safeBattery > 60 ? 'BALANCED' : 'NOMINAL'}</span>
+        <span className="text-white/15 hidden lg:inline">GHOST-LINK™</span>
         {/* Signal Status */}
         <div className="flex items-center gap-1.5" style={{ color: signalColor }}>
           <div className={`w-1.5 h-1.5 rounded-full ${signalLost ? 'animate-pulse' : 'bg-current'}`} />
