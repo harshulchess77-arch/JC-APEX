@@ -53,6 +53,9 @@ export function useRealtimeTelemetry(role = 'driver') {
   
   const channelRef = useRef(null);
   const commandTimeoutRef = useRef(null);
+  // Dedupes the same command arriving via broadcast AND the commands-table
+  // INSERT (different id schemes), keyed by payload text + arrival window.
+  const recentPayloadsRef = useRef(new Map());
 
   // Initialize connection - Use Supabase directly (skip WebSocket for demo)
   useEffect(() => {
@@ -88,8 +91,10 @@ export function useRealtimeTelemetry(role = 'driver') {
         }).catch(() => {});
       }
 
-      // Step 3: Create channel with unique name per role to avoid conflicts
-      const channelName = `race_commands_${role}_${Date.now()}`;
+      // Step 3: ALL roles share ONE broadcast topic. Supabase broadcast is
+      // topic-scoped: pit_command/driver_ack only reach clients joined to the
+      // same channel name, so a per-role name silently drops every command.
+      const channelName = 'race_commands';
       const channel = supabase.channel(channelName, {
         config: {
           broadcast: { self: true, ack: true },
@@ -196,6 +201,20 @@ export function useRealtimeTelemetry(role = 'driver') {
       sender: commandData.sender || 'PIT',
       status: COMMAND_STATUS.DELIVERED,
     };
+
+    const payloadKey = String(normalized.payload || '');
+    const now = Date.now();
+    const seenAt = recentPayloadsRef.current.get(payloadKey);
+    if (payloadKey && seenAt && now - seenAt < 10000) return; // dup via 2nd path
+    if (payloadKey) {
+      recentPayloadsRef.current.set(payloadKey, now);
+      // prune stale entries occasionally
+      if (recentPayloadsRef.current.size > 50) {
+        for (const [k, t] of recentPayloadsRef.current) {
+          if (now - t > 60000) recentPayloadsRef.current.delete(k);
+        }
+      }
+    }
 
     setIncomingCommands(prev => {
       // Avoid duplicate commands by id
