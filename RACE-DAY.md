@@ -5,13 +5,11 @@ Freeze window: stop pushing 2–3 h before the race. Rollback point: `git tag pr
 ## 1. Deploy order
 
 1. **Database** (do this FIRST, quiet window — RLS changes can lock writers):
-   - Fresh project: run `database/JCAPEX.sql` once in Supabase SQL Editor.
-   - Existing project: run in order —
-     `database/migrations/2026-11-09_rls_hardening.sql` →
-     `database/migrations/2026-11-09_weather_engine.sql`
+   - Run `database/JCAPEX.sql` once in Supabase SQL Editor (fresh or existing —
+     idempotent, drift guards repair older schemas).
    - Verify: `SELECT authenticate_passcode('DEMO@55');` returns `success:true`.
    - Verify RLS checklist: `database/migrations/RLS_TEST_CHECKLIST.md`.
-   - Rollback if needed: `2026-11-09_rls_hardening_rollback.sql`, `2026-11-09_weather_engine_rollback.sql`.
+   - Rollback scripts live in git history (migrations were consolidated into JCAPEX.sql).
 2. **Vercel env** (jc-apex.vercel.app → Settings → Environment Variables):
    - `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` — already set, no change.
 3. **Gateway env** (`gateway/.env`, never committed):

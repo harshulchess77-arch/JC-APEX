@@ -1,10 +1,14 @@
 -- ============================================================================
 -- JC-APEX COMPLETE DATABASE SCRIPT (JCAPEX.sql)
 -- Generated: 2026-11-10
--- Contains: master schema + RLS hardening + passcode auth + weather engine.
--- Safe to run on a FRESH Supabase project (SQL Editor -> paste -> Run).
--- For existing DBs prefer the individual files in migrations/ for selective
--- rollback. Rollback scripts are in migrations/*_rollback.sql.
+-- Contains: master schema + RLS hardening + passcode auth + weather engine
+--           + telemetry v3 + Web Serial ingest RPC + schema-drift repairs.
+-- This is the SINGLE canonical SQL file — all former migrations are folded in.
+-- WARNING: STEP 1 drops the core tables (telemetry_logs, commands, race_flags,
+--          race_commands, oracle_recommendations, ai_recommendations) — it is
+--          NOT data-preserving on an existing DB. Weather/auth tables survive.
+-- For existing DBs that only need drift repair, run the guarded ALTER/CREATE
+-- sections at the bottom of this file instead of the whole script.
 -- ==========================================================================
 
 -- ============================================================================
@@ -1319,6 +1323,15 @@ comment on function public.ingest_telemetry(jsonb) is
 -- ============================================================================
 -- Schema-drift guards (harmless on fresh installs, repair existing DBs)
 -- ============================================================================
+-- venues: live table may predate the weather migration (no radar_sites /
+-- obs_stations) - the seed INSERT above would fail with 42703 without these.
+ALTER TABLE public.venues
+    ADD COLUMN IF NOT EXISTS radar_sites  JSONB NOT NULL DEFAULT '[]',
+    ADD COLUMN IF NOT EXISTS obs_stations JSONB NOT NULL DEFAULT '[]';
+
+UPDATE public.venues SET radar_sites = '["KFFC"]'        WHERE slug = 'road_atlanta';
+UPDATE public.venues SET radar_sites = '["KJAX","KCLX"]' WHERE slug = 'jekyll_island';
+
 -- race_flags.active_mode: pit strategy mode persisted for driver polling.
 ALTER TABLE public.race_flags
     ADD COLUMN IF NOT EXISTS active_mode TEXT NOT NULL DEFAULT 'BALANCED';

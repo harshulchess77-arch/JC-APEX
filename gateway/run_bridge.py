@@ -181,7 +181,7 @@ class UnifiedTelemetryBridge:
             print(f"[SERIAL ERR] Could not open {port_to_use}: {e}")
             return False
 
-    # Columns of public.telemetry_logs (database/master.sql). The upload
+    # Columns of public.telemetry_logs (database/JCAPEX.sql). The upload
     # payload must never contain keys outside this set — PostgREST 400s.
     TELEMETRY_LOG_COLUMNS = {
         "id", "created_at", "session_id", "volts", "amps", "watts", "wh",

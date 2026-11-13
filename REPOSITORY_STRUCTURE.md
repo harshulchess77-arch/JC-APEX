@@ -12,7 +12,7 @@ JC-APEX/
 ├── .git/                          # Git version control
 ├── .vercel/                       # Vercel deployment configuration
 ├── database/                      # Database schemas and migrations
-│   └── master.sql                 # MASTER SQL FILE (consolidated schema)
+│   └── JCAPEX.sql                 # MASTER SQL FILE (consolidated schema)
 ├── firmware/                      # ESP32-S3 firmware source code
 │   ├── receiver/                  # LoRa receiver firmware
 │   │   └── receiver.ino
@@ -87,7 +87,7 @@ JC-APEX/
 - `database/ai_recommendations.sql` (72 lines)
 
 **After:**
-- `database/master.sql` (314 lines) - Single consolidated file
+- `database/JCAPEX.sql` (314 lines) - Single consolidated file
 
 **Changes:**
 - Merged all tables, indexes, RLS policies, and seed data
@@ -108,7 +108,7 @@ JC-APEX/
 - These are regenerated on each build via `npm run build`
 
 ### Documentation Updated
-- `SECURITY_REMEDIATION_SUMMARY.md` updated to reference `database/master.sql`
+- `SECURITY_REMEDIATION_SUMMARY.md` updated to reference `database/JCAPEX.sql`
 - All references to old SQL files replaced with consolidated file path
 
 ---
@@ -134,13 +134,13 @@ JC-APEX/
 ### No Code Changes Required
 - The consolidation does not require any application code changes
 - Supabase configuration remains the same
-- Run the master.sql file in Supabase SQL Editor to apply schema
+- Run the JCAPEX.sql file in Supabase SQL Editor to apply schema
 
 ### Deployment Commands
 ```bash
 # Apply database schema
 # 1. Go to Supabase Dashboard → SQL Editor
-# 2. Copy contents of database/master.sql
+# 2. Copy contents of database/JCAPEX.sql
 # 3. Run the script
 
 # Build and deploy
@@ -154,7 +154,7 @@ vercel --prod
 
 ## Verification Checklist
 
-- [x] All SQL files consolidated into `database/master.sql`
+- [x] All SQL files consolidated into `database/JCAPEX.sql`
 - [x] Old SQL files deleted (`JC-APEX_DATABASE.sql`, `ai_recommendations.sql`)
 - [x] Session CSV files moved to `sessions/` directory
 - [x] Build artifacts (`web/dist/`) removed
@@ -181,4 +181,4 @@ vercel --prod
 - `.git/` is excluded from tree view (version control metadata)
 - `sessions/` contains runtime data and should be gitignored
 - All source code is properly organized by functional area
-- Database schema is now single-source-of-truth in `master.sql`
+- Database schema is now single-source-of-truth in `JCAPEX.sql`

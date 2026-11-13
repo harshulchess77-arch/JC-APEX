@@ -28,7 +28,7 @@ All other devices — live gauges, charts, maps (plus 3s REST polling fallback)
 |---|---|
 | `web/` | React frontend (deployable to Vercel/Netlify/static host) |
 | `gateway/` | Optional Python Flask serial bridge + `schema.sql` |
-| `database/` | `master.sql` + `migrations/` — full schema, RLS, RPCs, Realtime |
+| `database/` | `JCAPEX.sql` — single consolidated schema: tables, RLS, RPCs, Realtime, weather |
 | `*.ino.ino` | Arduino sketches for transmitter & receiver |
 
 ## Prerequisites
@@ -42,7 +42,7 @@ All other devices — live gauges, charts, maps (plus 3s REST polling fallback)
 
 ### 1. Database
 
-In your Supabase project → **SQL Editor** → run `database/master.sql`, then every file in `database/migrations/` **in filename order**. This creates all tables, RLS policies, the `authenticate_passcode` RPC, Realtime publications, and the `ingest_telemetry` RPC used by the browser gateway.
+In your Supabase project → **SQL Editor** → run `database/JCAPEX.sql` once. This single file creates all tables, RLS policies, the `authenticate_passcode` and `ingest_telemetry` RPCs, Realtime publications, and the full weather schema — safe to re-run on existing databases (drift guards repair older schemas).
 
 ### 2. Frontend
 

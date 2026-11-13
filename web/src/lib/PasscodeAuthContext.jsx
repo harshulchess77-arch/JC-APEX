@@ -216,7 +216,7 @@ export const PasscodeAuthProvider = ({ children }) => {
    * login(selectedRole, passcode)
    *
    * SECURITY: Server-side verification via Supabase RPC `authenticate_passcode`
-   * (SECURITY DEFINER function, see database/master.sql STEP 8b). Falls back to
+   * (SECURITY DEFINER function, see database/JCAPEX.sql STEP 8b). Falls back to
    * local verification if the RPC is unavailable (e.g. migration not yet applied
    * or demo mode without Supabase env vars) so login UX is never broken.
    *

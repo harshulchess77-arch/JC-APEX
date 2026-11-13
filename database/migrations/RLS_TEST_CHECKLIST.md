@@ -44,7 +44,7 @@ through this checklist IN ORDER before race day. Rollback:
 - [ ] ACK the command on driver → confirm ACK registers on pit
       (CommandAckPanel / command history updates).
 - [ ] NOTE: this path was previously BROKEN by missing anon policies in
-      master.sql (INSERT was service_role-only, UPDATE had no policy).
+      JCAPEX.sql (INSERT was service_role-only, UPDATE had no policy).
       This migration FIXES it — verify it actually works now.
 
 ### 4. Flag change path (anon UPDATE on race_flags)
@@ -93,4 +93,4 @@ key with curl, or temporarily via Dashboard → Table Editor write attempt:
   contains the same passcodes as a fallback (see PasscodeAuthContext.jsx).
   True fix = Supabase Auth email/password or magic links.
 - `driver_profiles` / `drivers` tables referenced by driverService.js are
-  NOT in master.sql — verify they exist in prod or that page degrades.
+  NOT in JCAPEX.sql — verify they exist in prod or that page degrades.
