@@ -60,6 +60,12 @@ class UnifiedTelemetryBridge:
         self.ser = None
         self.running = True
         self.last_packet_id = -1
+        # Serial diagnostics: prove whether bytes are actually arriving
+        self._rx_bytes = 0
+        self._rx_lines = 0
+        self._rx_first_lines = []
+        self._last_rx_line_ts = 0.0
+        self._no_data_warned = False
 
         # Supabase configuration
         self.supabase_url = (os.getenv("SUPABASE_URL") or "").rstrip("/")
@@ -71,6 +77,9 @@ class UnifiedTelemetryBridge:
         )
         self.table_name = os.getenv("SUPABASE_TABLE", "telemetry_logs")
         self.schema_fallback_active = False
+        # Columns the live DB rejected — learned at runtime so the bridge
+        # self-heals when migrations haven't been applied yet.
+        self._bad_columns = set()
 
         if self.mode == "online" and (not self.supabase_url or not self.supabase_key):
             print("[WARN] Supabase credentials missing in .env. Falling back to OFFLINE (CSV-only) mode.")
@@ -125,8 +134,21 @@ class UnifiedTelemetryBridge:
             )
         print(f"[CSV BACKUP] Logging all frames to: {self.csv_backup}")
 
+    def list_serial_ports(self):
+        """Print every detected COM/tty port so the user can spot the
+        Heltec if auto-detect picked wrong."""
+        ports = list(serial.tools.list_ports.comports())
+        if not ports:
+            print("[SERIAL] No serial ports found at all.")
+            return []
+        print("[SERIAL] Detected ports:")
+        for p in ports:
+            print(f"    {p.device:12s} {p.description or ''} "
+                  f"({p.hwid or 'no hwid'})")
+        return ports
+
     def auto_detect_serial_port(self):
-        ports = serial.tools.list_ports.comports()
+        ports = self.list_serial_ports()
         candidates = []
         for p in ports:
             desc = (p.description or "").lower()
@@ -138,6 +160,9 @@ class UnifiedTelemetryBridge:
 
         if candidates:
             print(f"[AUTO-DETECT] Selected serial port: {candidates[0]}")
+            if len(candidates) > 1:
+                print(f"[AUTO-DETECT] Other candidates: {candidates[1:]} "
+                      f"(override with SERIAL_PORT=<port>)")
             return candidates[0]
         return None
 
@@ -155,6 +180,64 @@ class UnifiedTelemetryBridge:
         except serial.SerialException as e:
             print(f"[SERIAL ERR] Could not open {port_to_use}: {e}")
             return False
+
+    # Columns of public.telemetry_logs (database/master.sql). The upload
+    # payload must never contain keys outside this set — PostgREST 400s.
+    TELEMETRY_LOG_COLUMNS = {
+        "id", "created_at", "session_id", "volts", "amps", "watts", "wh",
+        "speed_h", "speed_g", "latitude", "longitude", "sats", "rssi",
+        "snr", "seq", "boot", "uptime_ms", "flags", "loss_pct",
+    }
+
+    def _make_upload_payload(self, data, seq, boot, flags, loss_pct,
+                             iso_time):
+        """Build the Supabase row. Keys MUST be a subset of
+        TELEMETRY_LOG_COLUMNS — verified by tests/test_bridge_payload.py."""
+        f = lambda k, d=0.0: float(data.get(k) or d)
+        i = lambda k, d=0: int(data.get(k) or d)
+        volts = f("volts") or f("voltage")
+        amps = f("amps") or f("current")
+        watts = f("watts") or f("power") or (volts * amps)
+        payload = {
+            "seq": seq,
+            "boot": boot,
+            "uptime_ms": i("uptime_ms") or None,
+            "volts": round(volts, 2),
+            "amps": round(amps, 2),
+            "watts": round(watts, 1),
+            "wh": round(f("wh") or f("watt_hours"), 1),
+            "speed_h": round(f("speed_h") or f("speed_hall"), 1),
+            "speed_g": round(f("speed_g") or f("speed_gps"), 1),
+            "latitude": round(f("lat") or f("latitude"), 6),
+            "longitude": round(f("lng") or f("longitude"), 6),
+            "sats": i("sats") or i("satellites"),
+            "rssi": i("rssi"),
+            "snr": round(f("snr"), 1),
+            "flags": flags,
+            "loss_pct": round(loss_pct, 1),
+            "session_id": self.session_id,
+            "created_at": iso_time,
+        }
+        # Drop columns the live schema has already rejected.
+        bad = getattr(self, "_bad_columns", set())
+        return {k: v for k, v in payload.items() if k not in bad} \
+            if bad else payload
+
+    @staticmethod
+    def _rejected_column_name(error_text):
+        """Extract the column name PostgREST complained about, or None."""
+        import re
+        m = re.search(r"'([A-Za-z_][A-Za-z0-9_]*)'\s+column", error_text) \
+            or re.search(r"column\s+'([A-Za-z_][A-Za-z0-9_]*)'", error_text)
+        return m.group(1) if m else None
+
+    @classmethod
+    def _strip_rejected_columns(cls, payload, error_text):
+        bad = cls._rejected_column_name(error_text)
+        if bad and bad in payload:
+            print(f"[SUPABASE] dropping rejected column '{bad}'")
+            return {k: v for k, v in payload.items() if k != bad}
+        return payload
 
     def _supabase_worker(self):
         """Background thread that uploads telemetry frames without blocking USB Serial."""
@@ -178,19 +261,35 @@ class UnifiedTelemetryBridge:
             try:
                 res = self.http_session.post(endpoint, headers=headers, json=payload, timeout=1.5)
 
-                if res.status_code == 200 or res.status_code == 201:
-                    # Success - packet uploaded
+                if res.status_code in (200, 201):
                     pass
                 elif res.status_code == 400:
-                    print(f"[SUPABASE ERR 400] Bad request: {res.text[:100]}")
-                    # Automatic fallback if database schema does not yet have newer columns (e.g. 'wh')
+                    # Schema drift: learn rejected columns permanently and
+                    # retry until the row fits the LIVE schema (handles DBs
+                    # where v3 migrations haven't been applied).
+                    print(f"[SUPABASE ERR 400] {(res.text or '')[:140]}")
                     if not self.schema_fallback_active:
-                        print("[SUPABASE NOTICE] Retrying without extended columns ('wh')...")
+                        print("[SUPABASE NOTICE] Schema mismatch — "
+                              "retrying without rejected columns...")
                         self.schema_fallback_active = True
-
-                    if self.schema_fallback_active and "wh" in payload:
-                        fallback_payload = {k: v for k, v in payload.items() if k != "wh"}
-                        self.http_session.post(endpoint, headers=headers, json=fallback_payload, timeout=1.5)
+                    fixed = payload
+                    for _ in range(10):
+                        bad = self._rejected_column_name(res.text or "")
+                        if not bad or bad not in fixed:
+                            break
+                        self._bad_columns.add(bad)
+                        fixed = {k: v for k, v in fixed.items() if k != bad}
+                        print(f"[SUPABASE] permanently dropping '{bad}'")
+                        res = self.http_session.post(
+                            endpoint, headers=headers, json=fixed,
+                            timeout=1.5)
+                        if res.status_code in (200, 201):
+                            break
+                        if res.status_code != 400:
+                            break
+                    if res.status_code not in (200, 201):
+                        print(f"[SUPABASE ERR {res.status_code} after "
+                              f"fallback] {(res.text or '')[:100]}")
                 else:
                     print(f"[SUPABASE ERR {res.status_code}] {res.text[:100]}")
 
@@ -359,23 +458,10 @@ class UnifiedTelemetryBridge:
                 f"{speed_h:.1f},{speed_g:.1f},{lat:.6f},{lng:.6f},{sats},{rssi},{snr:.1f}\n"
             )
 
-        # 2. Enqueue for non-blocking Supabase Realtime upload
+        # 2. Enqueue for non-blocking Supabase Realtime upload.
         if self.live_upload_enabled:
-            payload = {
-                "packet_id": packet_id,
-                "volts": round(volts, 2),
-                "amps": round(amps, 2),
-                "watts": round(watts, 1),
-                "wh": round(wh, 1),
-                "speed_h": round(speed_h, 1),
-                "speed_g": round(speed_g, 1),
-                "lat": round(lat, 6),
-                "lng": round(lng, 6),
-                "sats": sats,
-                "rssi": rssi,
-                "snr": round(snr, 1),
-                "created_at": iso_time,
-            }
+            payload = self._make_upload_payload(
+                data, seq, boot, flags, loss_pct, iso_time)
             if not self.upload_queue.full():
                 self.upload_queue.put_nowait(payload)
 
@@ -437,7 +523,20 @@ class UnifiedTelemetryBridge:
             except Exception as e:
                 print(f"[AI ORACLE] Processing error: {e}")
 
+    def _check_serial_silence(self):
+        """Warn loudly when the port is open but delivering nothing —
+        the classic 'connected to the wrong COM port' failure."""
+        if self._rx_lines == 0 and not self._no_data_warned \
+                and time.time() - getattr(self, "_connect_ts", time.time()) > 10:
+            self._no_data_warned = True
+            port = self.serial_port or "auto-detected"
+            print(f"[SERIAL] NO DATA for >10s on {port} — check that this "
+                  f"is the Heltec receiver (see port list above), that the "
+                  f"receiver is powered, and that firmware is flashed. "
+                  f"Override with SERIAL_PORT=<port>.")
+
     def run(self):
+        self._connect_ts = time.time()
         retry_delay = 3
         while self.running:
             if not self.ser or not self.ser.is_open:
@@ -451,10 +550,23 @@ class UnifiedTelemetryBridge:
             try:
                 raw_bytes = self.ser.readline()
                 if not raw_bytes:
+                    self._check_serial_silence()
                     continue
+                self._rx_bytes += len(raw_bytes)
+                self._rx_lines += 1
+                self._last_rx_line_ts = time.time()
+                self._no_data_warned = False
                 line = raw_bytes.decode("utf-8", errors="ignore").strip()
                 if line:
+                    # Echo the first few raw lines verbatim so a wrong
+                    # baud rate / wrong protocol is immediately obvious.
+                    if len(self._rx_first_lines) < 5:
+                        self._rx_first_lines.append(line)
+                        print(f"[SERIAL RAW #{len(self._rx_first_lines)}] "
+                              f"{line[:160]}")
                     self.process_line(line)
+                else:
+                    self._check_serial_silence()
             except serial.SerialException as e:
                 print(f"[SERIAL DISCONNECTED] {e}. Attempting automatic reconnect...")
                 try:
