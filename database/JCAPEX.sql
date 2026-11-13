@@ -1341,6 +1341,12 @@ ALTER TABLE public.race_flags
 ALTER TABLE public.weather_current
     ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'none';
 
+-- weather_current.age_seconds: some live DBs created it as int4 while the
+-- canonical schema uses float8. Converge to float8; whole-second int writes
+-- from the gateway remain valid either way.
+ALTER TABLE public.weather_current
+    ALTER COLUMN age_seconds TYPE DOUBLE PRECISION;
+
 -- weather_history / weather_manual / weather_model_weights: created in the
 -- weather section above with CREATE TABLE IF NOT EXISTS, so existing DBs that
 -- ran an older partial setup get them here too (all statements idempotent).

@@ -1173,7 +1173,10 @@ class WeatherEngine:
                 "source": "weather-engine",
                 "stale": bool(p.get("stale")),
                 "offline": bool(p.get("offline")),
-                "age_seconds": p.get("age_seconds"),
+                # Live DBs may have age_seconds as int4 while fresh installs
+                # use float8 — whole seconds are accepted by both.
+                "age_seconds": (int(round(p["age_seconds"]))
+                                if p.get("age_seconds") is not None else None),
                 "fetched_at": p.get("fetched_at"),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
@@ -1197,13 +1200,17 @@ class WeatherEngine:
 
         try:
             if current_rows:
-                res = _post("weather_current", current_rows)
+                # on_conflict=venue_slug: live tables may have an `id` PK while
+                # fresh installs use venue_slug PK — pin the upsert target.
+                res = _post("weather_current?on_conflict=venue_slug",
+                            current_rows)
                 if res.status_code >= 300:
                     # Live schema may predate the `source` column (table was
                     # created before the weather migration) — retry stripped.
                     stripped = [{k: v for k, v in row.items() if k != "source"}
                                 for row in current_rows]
-                    res = _post("weather_current", stripped)
+                    res = _post("weather_current?on_conflict=venue_slug",
+                                stripped)
                 if res.status_code >= 300:
                     print(f"[WEATHER] weather_current upsert failed: "
                           f"HTTP {res.status_code} {res.text[:200]}")
