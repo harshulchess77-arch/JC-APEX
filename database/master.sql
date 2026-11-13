@@ -52,8 +52,11 @@ CREATE TABLE public.telemetry_logs (
     seq INT DEFAULT NULL,
     boot INT DEFAULT NULL,
     uptime_ms BIGINT DEFAULT NULL,
+    utc BIGINT DEFAULT NULL,
+    hdop NUMERIC(3,1) DEFAULT NULL,
     flags INT DEFAULT NULL,
-    loss_pct NUMERIC(4,1) DEFAULT NULL
+    loss_pct NUMERIC(4,1) DEFAULT NULL,
+    rx_ms BIGINT DEFAULT NULL
 );
 
 -- Create indexes for performance

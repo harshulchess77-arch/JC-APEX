@@ -61,8 +61,11 @@ CREATE TABLE public.telemetry_logs (
     seq INT DEFAULT NULL,
     boot INT DEFAULT NULL,
     uptime_ms BIGINT DEFAULT NULL,
+    utc BIGINT DEFAULT NULL,
+    hdop NUMERIC(3,1) DEFAULT NULL,
     flags INT DEFAULT NULL,
-    loss_pct NUMERIC(4,1) DEFAULT NULL
+    loss_pct NUMERIC(4,1) DEFAULT NULL,
+    rx_ms BIGINT DEFAULT NULL
 );
 
 -- Create indexes for performance
@@ -100,11 +103,12 @@ COMMENT ON TABLE public.commands IS 'Pit-to-driver command history with acknowle
 CREATE TABLE public.race_flags (
     id INT PRIMARY KEY DEFAULT 1,
     updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-    active_flag TEXT DEFAULT 'GREEN'
+    active_flag TEXT DEFAULT 'GREEN',
+    active_mode TEXT DEFAULT 'BALANCED'
 );
 
 -- Initialize race flags
-INSERT INTO public.race_flags (id, active_flag) VALUES (1, 'GREEN') ON CONFLICT (id) DO NOTHING;
+INSERT INTO public.race_flags (id, active_flag, active_mode) VALUES (1, 'GREEN', 'BALANCED') ON CONFLICT (id) DO NOTHING;
 
 -- Comment on table
 COMMENT ON TABLE public.race_flags IS 'Race control flag state (GREEN, YELLOW, RED, BLUE, etc.)';
@@ -1234,3 +1238,87 @@ COMMIT;
 --   WHERE n.nspname='public' AND proname IN
 --     ('update_updated_at_column','calculate_session_metrics','cleanup_old_telemetry');
 -- ============================================================================
+
+
+-- ##################### MIGRATION: WEB SERIAL INGEST RPC + REPAIR (2026-11-13) #####################
+
+-- ============================================================================
+-- JC-APEX MIGRATION: Web Serial ingest RPC (2026-11-11) + schema repair
+-- ============================================================================
+-- The in-browser Web Serial gateway (web/src/lib/serialReceiver.js) runs on
+-- the pit laptop with only the anon key. telemetry_logs RLS intentionally
+-- allows anon SELECT + Realtime but NOT INSERT - writes are service_role only.
+--
+-- This SECURITY DEFINER RPC validates and whitelists fields before inserting,
+-- preserving the hardened table policy while enabling browser-based ingest.
+-- Consolidated here from 2026-11-11_web_serial_ingest.sql.
+-- ============================================================================
+
+create or replace function public.ingest_telemetry(payload jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if payload is null or jsonb_typeof(payload) <> 'object' then
+    raise warning 'ingest_telemetry: payload is not an object';
+    return;
+  end if;
+
+  insert into public.telemetry_logs (
+    session_id, volts, amps, watts, wh,
+    speed_h, speed_g,
+    latitude, longitude, sats,
+    rssi, snr,
+    seq, boot, uptime_ms, utc, hdop, flags, loss_pct
+  ) values (
+    coalesce(nullif(payload->>'session_id', ''), 'race-session-48v'),
+    coalesce((payload->>'volts')::numeric, 0),
+    coalesce((payload->>'amps')::numeric, 0),
+    coalesce((payload->>'watts')::numeric, 0),
+    coalesce((payload->>'wh')::double precision, 0),
+    coalesce((payload->>'speed_h')::numeric, 0),
+    coalesce((payload->>'speed_g')::numeric, 0),
+    coalesce((payload->>'latitude')::numeric, 0),
+    coalesce((payload->>'longitude')::numeric, 0),
+    coalesce((payload->>'sats')::int, 0),
+    coalesce((payload->>'rssi')::int, 0),
+    coalesce((payload->>'snr')::numeric, 0),
+    nullif(payload->>'seq', '')::int,
+    nullif(payload->>'boot', '')::int,
+    nullif(payload->>'uptime_ms', '')::bigint,
+    nullif(payload->>'utc', '')::bigint,
+    nullif(payload->>'hdop', '')::numeric,
+    nullif(payload->>'flags', '')::int,
+    nullif(payload->>'loss_pct', '')::numeric
+  );
+exception
+  when others then
+    raise warning 'ingest_telemetry dropped packet: %', sqlerrm;
+end;
+$$;
+
+revoke all on function public.ingest_telemetry(jsonb) from public;
+grant execute on function public.ingest_telemetry(jsonb) to anon, authenticated;
+
+comment on function public.ingest_telemetry(jsonb) is
+  'Security-definer ingest for the in-browser Web Serial gateway. Whitelists telemetry_logs columns; safe to call with the anon key.';
+
+-- ============================================================================
+-- Schema-drift guards (harmless on fresh installs, repair existing DBs)
+-- ============================================================================
+-- race_flags.active_mode: pit strategy mode persisted for driver polling.
+ALTER TABLE public.race_flags
+    ADD COLUMN IF NOT EXISTS active_mode TEXT NOT NULL DEFAULT 'BALANCED';
+
+-- weather_current.source: present in the weather section above; this guard
+-- covers DBs where weather_current predates the weather migration.
+ALTER TABLE public.weather_current
+    ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'none';
+
+-- weather_history / weather_manual / weather_model_weights: created in the
+-- weather section above with CREATE TABLE IF NOT EXISTS, so existing DBs that
+-- ran an older partial setup get them here too (all statements idempotent).
+
+NOTIFY pgrst, 'reload schema';
