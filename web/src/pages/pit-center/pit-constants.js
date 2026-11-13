@@ -6,6 +6,7 @@ export const TABS = [
   { id: 'circuit-map',     label: 'CIRCUIT MAP'      },
   { id: 'driver-profiles', label: 'DRIVER PROFILES'  },
   { id: 'post-analysis',   label: 'POST-ANALYSIS'    },
+  { id: 'live-csv',        label: 'LIVE CSV'        },
 ];
 
 export const STRATEGY_MODES = [

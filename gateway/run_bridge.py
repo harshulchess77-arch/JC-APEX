@@ -452,11 +452,14 @@ class UnifiedTelemetryBridge:
         iso_time = datetime.now(timezone.utc).isoformat()
 
         # 1. Always write to local CSV immediately (Zero data loss guarantee)
+        csv_row = (
+            f"{iso_time},{packet_id},{volts:.2f},{amps:.2f},{watts:.1f},{wh:.1f},"
+            f"{speed_h:.1f},{speed_g:.1f},{lat:.6f},{lng:.6f},{sats},{rssi},{snr:.1f}"
+        )
         with open(self.csv_backup, "a", encoding="utf-8") as f:
-            f.write(
-                f"{iso_time},{packet_id},{volts:.2f},{amps:.2f},{watts:.1f},{wh:.1f},"
-                f"{speed_h:.1f},{speed_g:.1f},{lat:.6f},{lng:.6f},{sats},{rssi},{snr:.1f}\n"
-            )
+            f.write(csv_row + "\n")
+        if os.getenv("CSV_ECHO"):
+            print(f"[CSV] {csv_row}")
 
         # 2. Enqueue for non-blocking Supabase Realtime upload.
         if self.live_upload_enabled:

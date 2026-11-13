@@ -14,6 +14,7 @@ import { TABS } from './pit-center/pit-constants';
 import AIDrivingOraclePanel from '../components/oracle/AIDrivingOraclePanel';
 import AIOraclePanel from '../components/pit/AIOraclePanel';
 import WeatherStrip from '../components/pit/WeatherStrip';
+import LiveCsvTab from '../components/pit/LiveCsvTab';
 
 export default function PitCenter() {
   const {
@@ -142,6 +143,9 @@ export default function PitCenter() {
                 sessionId={sessionId}
                 telemetryHistory={telemetryHistory}
               />
+            )}
+            {activeTab === 'live-csv'        && (
+              <LiveCsvTab telemetryHistory={telemetryHistory} sessionId={sessionId} />
             )}
           </div>
         </div>
