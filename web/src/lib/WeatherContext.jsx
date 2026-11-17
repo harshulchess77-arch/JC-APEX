@@ -85,7 +85,7 @@ export function WeatherProvider({ children }) {
     };
 
     fetchAll();
-    const poll = setInterval(fetchAll, 30000);
+    const poll = setInterval(() => { if (!document.hidden) fetchAll(); }, 30000);
 
     // Realtime: unique channel name, removeChannel cleanup (learned lifecycle rules)
     const chName = `weather_current_${Date.now()}`;

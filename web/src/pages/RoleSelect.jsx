@@ -146,12 +146,12 @@ export default function RoleSelect() {
           <div className="text-[10px] font-mono text-muted-foreground/35 tracking-[0.25em] uppercase mb-3 px-1">
             Access Password
           </div>
+          <form onSubmit={(e) => { e.preventDefault(); handleEnter(); }}>
           <div className="relative">
             <input
               type={showPin ? 'text' : 'password'}
               value={pin}
               onChange={e => setPin(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && handleEnter()}
               placeholder="Enter password..."
               aria-label="Access password"
               className="w-full px-4 py-3.5 rounded border border-border bg-card/20 text-foreground font-mono text-base placeholder:text-muted-foreground/20 focus:outline-none focus:border-primary/40 focus:bg-card/40 transition-all"
@@ -164,6 +164,7 @@ export default function RoleSelect() {
               {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
           </div>
+          </form>
           <div className="flex items-center justify-between mt-2 px-1">
             {error
               ? <p className="text-[11px] font-mono text-primary">{error}</p>

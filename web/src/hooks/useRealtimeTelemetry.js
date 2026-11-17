@@ -426,6 +426,7 @@ export function useRealtimeTelemetry(role = 'driver') {
   useEffect(() => {
     if (role !== 'driver' || !supabase?.from) return undefined;
     const poll = setInterval(async () => {
+      if (document.hidden) return;
       try {
         const since = new Date(Date.now() - 90_000).toISOString();
         const { data, error } = await supabase
@@ -462,6 +463,7 @@ export function useRealtimeTelemetry(role = 'driver') {
   useEffect(() => {
     if (role === 'driver' || !supabase?.from) return undefined;
     const poll = setInterval(async () => {
+      if (document.hidden) return;
       try {
         const { data, error } = await supabase
           .from('commands')
@@ -498,6 +500,7 @@ export function useRealtimeTelemetry(role = 'driver') {
   useEffect(() => {
     if (role !== 'driver' || !supabase?.from) return undefined;
     const poll = setInterval(async () => {
+      if (document.hidden) return;
       try {
         const { data, error } = await supabase
           .from('race_flags')

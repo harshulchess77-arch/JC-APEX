@@ -71,6 +71,7 @@ export function useLiveTelemetry({ enabled, sessionId, setTelemetry, setHardware
 
     // --- Fallback poll: newest row every 3s (covers blocked WebSockets) ---
     const pollTimer = setInterval(async () => {
+      if (document.hidden) return; // background tab: Realtime + next tick cover it
       try {
         let query = supabase
           .from('telemetry_logs')

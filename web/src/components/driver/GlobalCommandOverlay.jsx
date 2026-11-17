@@ -58,6 +58,14 @@ const getCommandCategory = (commandText) => {
 };
 
 export default function GlobalCommandOverlay() {
+  // Don't burn Supabase polls/subscriptions on the login screen — commands
+  // only matter once a session exists.
+  const { isAuthed } = usePasscodeAuth();
+  if (!isAuthed) return null;
+  return <GlobalCommandOverlayInner />;
+}
+
+function GlobalCommandOverlayInner() {
   // This overlay is mounted on EVERY page. Only a driver-role session may
   // consume commands — otherwise the pit wall pops the directive banner and
   // can ack commands meant for the driver.
